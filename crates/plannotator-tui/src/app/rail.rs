@@ -249,8 +249,12 @@ impl App {
                 1 => " · 1 image".to_owned(),
                 n => format!(" · {n} images"),
             };
+            let from = match &entry.annotation.author_name {
+                Some(name) => format!(" · {name}"),
+                None => String::new(),
+            };
             let title = Span::styled(
-                format!(" {icon}{images}{sent} "),
+                format!(" {icon}{from}{images}{sent} "),
                 match (unread, resolved || (entry.thread.is_none() && !highlighted)) {
                     (true, _) => Style::new().fg(UNREAD),
                     (false, true) => Style::new().fg(Color::DarkGray),

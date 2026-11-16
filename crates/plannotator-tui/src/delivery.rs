@@ -2,8 +2,13 @@
 //!
 //! The app renders feedback with one function regardless of target; only the target
 //! varies. Clipboard is the standalone default. Inside Herdr the target is an agent's pane
-//! and the transport is `herdr agent prompt`. Nothing else in the app knows which is in use;
-//! it only distinguishes the three outcomes below.
+//! and the transport is `herdr agent prompt`; inside Rex it is an agent's block and the `rex`
+//! CLI (`crate::rex::agent`); inside herdr-core it is an agent's terminal and `hc send`
+//! (`crate::hc::agent`). Anywhere else, a delivery command can take the feedback on stdin
+//! (`command`). Nothing else in the app knows which is in use; it only distinguishes the
+//! three outcomes below.
+
+pub(crate) mod command;
 
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -12,9 +17,10 @@ use std::process::{Command, Stdio};
 /// Why a send did not land. The app reacts differently to each.
 #[derive(Debug)]
 pub(crate) enum DeliveryError {
-    /// The agent is at a dialog and Herdr refused the prompt; retry later.
+    /// The agent is at a dialog and its host (Herdr, Rex or hc) refused the prompt; retry later.
     Blocked(String),
-    /// No agent to send to: pane gone, agent not detected yet, herdr binary missing.
+    /// No agent to send to: pane gone, agent not detected yet, herdr, rex or hc binary missing.
+    /// The review copies the feedback instead.
     Unavailable(String),
     /// Anything else, with whatever the transport said.
     Failed(anyhow::Error),
@@ -25,6 +31,25 @@ impl std::fmt::Display for DeliveryError {
         match self {
             Self::Blocked(msg) | Self::Unavailable(msg) => f.write_str(msg),
             Self::Failed(err) => write!(f, "{err:#}"),
+        }
+    }
+}
+
+impl DeliveryError {
+    /// Whether the feedback should go to the clipboard instead: the agent is at a dialog or
+    /// gone, so the person can paste it themselves. A failed transport copies nothing.
+    pub(crate) fn wants_copy(&self) -> bool {
+        matches!(self, Self::Blocked(_) | Self::Unavailable(_))
+    }
+
+    /// What the footer says about a send that did not land: `copied` when the text went to
+    /// the clipboard instead, and `retry` the key that tries again.
+    pub(crate) fn status(&self, target: &str, copied: bool, retry: char) -> String {
+        let copied = if copied { " · copied to clipboard" } else { "" };
+        match self {
+            Self::Blocked(_) => format!("{target} is at a dialog{copied} · {retry} retry"),
+            Self::Unavailable(msg) => format!("no agent to send to ({msg}){copied} · {retry} retry"),
+            Self::Failed(err) => format!("send failed: {err:#} · {retry} retry"),
         }
     }
 }
@@ -47,6 +72,11 @@ pub(crate) trait Delivery {
         None
     }
     fn deliver(&self, feedback: &str) -> Result<(), DeliveryError>;
+    /// What the person still has to do after the last `deliver` succeeded, shown with its
+    /// status: the feedback reached the agent but did not finish, e.g. it waits unsubmitted.
+    fn notice(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The OSC 52 sequence that hands `text` to the terminal's clipboard.

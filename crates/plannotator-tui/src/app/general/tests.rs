@@ -39,6 +39,7 @@ fn escape_leaves_the_general_comment_as_it_was() {
     press(&mut app, 'C');
     type_text(&mut app, "never mind");
     key(&mut app, KeyCode::Esc);
+    press(&mut app, 'y');
     assert_eq!(app.mode, Mode::Browse);
     assert!(app.open.store.general().is_none());
     std::fs::remove_dir_all(root).expect("cleanup");
@@ -122,6 +123,7 @@ fn escape_from_the_quit_comment_returns_to_the_question() {
     press(&mut app, 'c');
     type_text(&mut app, "never mind");
     key(&mut app, KeyCode::Esc);
+    press(&mut app, 'y');
     assert_eq!(app.mode, Mode::ConfirmQuit);
     assert!(app.open.store.general().is_none());
     assert!(delivery.calls.borrow().is_empty() && !app.quit);

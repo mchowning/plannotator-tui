@@ -250,7 +250,8 @@ fn a_status_leads_the_footer_and_the_name_counters_and_key_help_stay() {
         footer.trim_start().starts_with("comment saved · plan.md · 1 annotations · block 1/"),
         "footer was {footer:?}"
     );
-    assert!(footer.trim_end().ends_with("· q quit"), "key help is still drawn: {footer:?}");
+    let help = row(&rows, 18);
+    assert!(help.trim_end().ends_with("· q quit"), "key help is still drawn: {help:?}");
     // Once the status is cleared the same line continues with the name.
     app.status = None;
     let rows = draw_sized(&mut app, 140, 20);
@@ -283,6 +284,60 @@ fn newest_opens_the_newest_reply_and_leaves_the_picker_on_p() {
     app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Esc))).expect("esc");
     assert_eq!(app.mode, Mode::Browse);
     assert_eq!(app.open.doc.source, "# Third\n\nnewest message\n", "esc returns to what was open");
+}
+
+#[test]
+fn the_picker_scrolls_to_keep_the_cursor_in_view() {
+    let mut app = picker_of_replies(30);
+    for _ in 0..20 {
+        app.handle_event(&Event::Key(KeyEvent::from(KeyCode::Char('j')))).expect("j");
+    }
+    let rows = draw_sized(&mut app, 80, 14);
+    let drawn = |app: &App, wanted: usize| {
+        app.geometry.pick_rows.iter().find(|(_, index)| *index == wanted).map(|(rect, _)| *rect)
+    };
+    let cursor = drawn(&app, 20).expect("cursor row drawn");
+    assert!(row(&rows, usize::from(cursor.y)).contains("reply 20"), "{rows:#?}");
+    // A row above the cursor, so a click that opened the cursor's message would fail.
+    let above = drawn(&app, 15).expect("rows above the cursor drawn too");
+    click(&mut app, MouseEventKind::Down(MouseButton::Left), above.x, above.y);
+    assert_eq!(app.mode, Mode::Browse);
+    assert_eq!(app.open.doc.source, "reply 15\n");
+}
+
+/// A picker over `count` replies, `reply 0` the newest.
+fn picker_of_replies(count: usize) -> App {
+    use plannotator_tui_hosts::{Message, Role};
+    let messages: Vec<Message> = (0..count)
+        .map(|index| Message {
+            id: format!("m{index}"),
+            role: Role::Assistant,
+            text: format!("reply {index}\n"),
+            at: Some("2026-08-28T12:00:00.000Z".to_owned()),
+        })
+        .collect();
+    let mut app =
+        App::open_message("claude", "/tmp/transcript.jsonl", None, messages, 60, Box::new(Discard), false)
+            .expect("opens");
+    app.data_dir = scratch_data_dir();
+    app
+}
+
+#[test]
+fn page_keys_move_the_picker_half_a_list_and_home_and_end_to_either_end() {
+    let mut app = picker_of_replies(30);
+    draw_sized(&mut app, 80, 14);
+    let page = app.geometry.pick_rows.len() / 2;
+    assert!(page > 1, "the list shows a few rows");
+    let mut press = |code: KeyCode| {
+        app.handle_event(&Event::Key(KeyEvent::from(code))).expect("key");
+        (app.pick_cursor, app.open.doc.source.clone())
+    };
+    assert_eq!(press(KeyCode::PageDown), (page, format!("reply {page}\n")), "the preview follows");
+    assert_eq!(press(KeyCode::PageUp).0, 0);
+    assert_eq!(press(KeyCode::End), (29, "reply 29\n".to_owned()));
+    assert_eq!(press(KeyCode::PageDown).0, 29, "paging stops at the oldest");
+    assert_eq!(press(KeyCode::Home).0, 0);
 }
 
 #[test]
@@ -583,6 +638,168 @@ fn a_on_a_block_approves_it_without_a_comment_box() {
 }
 
 #[test]
+fn a_title_too_long_for_the_box_continues_on_its_bottom_border() {
+    let mut app = app(Box::new(Discard));
+    app.ui.comment_width = 38;
+    draw(&mut app);
+    app.handle_event(&click_at(5, 4)).expect("click");
+    app.handle_event(&click_at(5, 4)).expect("double click");
+    app.handle_event(&key(KeyCode::Char('c'), KeyModifiers::NONE)).expect("compose");
+    app.handle_event(&Event::Paste("draft".to_owned())).expect("paste");
+    let rows = draw(&mut app);
+    let title = rows.iter().position(|r| r.contains("\u{23ce} save")).expect("title row");
+    assert!(row(&rows, title).contains("a-\u{23ce} newline"), "{rows:#?}");
+    assert!(row(&rows, title + 1).contains("draft"), "{rows:#?}");
+    assert!(row(&rows, title + 2).contains("esc cancel"), "{rows:#?}");
+}
+
+#[test]
+fn up_and_down_move_by_row_for_keys_queued_before_the_box_is_first_drawn() {
+    let mut app = app(Box::new(Discard));
+    app.ui.comment_width = 48;
+    draw(&mut app);
+    app.handle_event(&click_at(5, 4)).expect("click");
+    app.handle_event(&click_at(5, 4)).expect("double click");
+    app.handle_event(&key(KeyCode::Char('c'), KeyModifiers::NONE)).expect("compose");
+    app.handle_event(&Event::Paste("word ".repeat(12))).expect("paste");
+    app.handle_event(&key(KeyCode::Up, KeyModifiers::NONE)).expect("up");
+    assert_eq!(app.compose.wrapped(44).1, 0, "up left the second row");
+}
+
+#[test]
+fn the_cursor_shows_past_the_last_character_of_a_full_row() {
+    let mut app = app(Box::new(Discard));
+    draw(&mut app);
+    app.handle_event(&click_at(5, 4)).expect("click");
+    app.handle_event(&click_at(5, 4)).expect("double click");
+    app.handle_event(&key(KeyCode::Char('c'), KeyModifiers::NONE)).expect("compose");
+    draw(&mut app);
+    let full = "a".repeat(app.geometry.compose_wrap);
+    app.handle_event(&Event::Paste(full.clone())).expect("paste");
+
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
+    terminal.draw(|frame| app.draw(frame)).expect("draw");
+    let cursor = terminal.get_cursor_position().expect("cursor");
+    let buffer = terminal.backend().buffer();
+    let text_row: String = (0..buffer.area.width)
+        .filter_map(|x| buffer.cell((x, cursor.y)))
+        .map(|cell| cell.symbol().to_owned())
+        .collect();
+    let start = text_row.find(&full).expect("the full row is drawn whole");
+    let text_start = text_row.get(..start).unwrap_or_default().chars().count();
+    assert_eq!(usize::from(cursor.x), text_start + full.len());
+}
+
+#[test]
+fn a_wide_comment_box_keeps_its_title_on_one_row_and_wraps_to_its_width() {
+    let mut app = app(Box::new(Discard));
+    app.ui.comment_width = 60;
+    let wide = |app: &mut App| crate::app::review_test_support::draw(app, 200, 30);
+    wide(&mut app);
+    app.handle_event(&click_at(5, 4)).expect("click");
+    app.handle_event(&click_at(5, 4)).expect("double click");
+    app.handle_event(&key(KeyCode::Char('c'), KeyModifiers::NONE)).expect("compose");
+    let screen = wide(&mut app);
+    assert_eq!(app.geometry.compose_wrap, 56);
+    assert!(screen.lines().any(|r| r.contains("\u{23ce} save") && r.contains("esc cancel")), "{screen}");
+}
+
+#[test]
+fn a_narrow_pane_narrows_the_comment_box_and_its_wrapping_with_it() {
+    let mut app = app(Box::new(Discard));
+    app.ui.comment_width = 500;
+    draw(&mut app);
+    app.handle_event(&click_at(5, 4)).expect("click");
+    app.handle_event(&click_at(5, 4)).expect("double click");
+    app.handle_event(&key(KeyCode::Char('c'), KeyModifiers::NONE)).expect("compose");
+    draw(&mut app);
+    assert_eq!(app.geometry.compose_wrap, usize::from(app.geometry.doc.width) - 4);
+}
+
+#[test]
+fn esc_on_a_typed_comment_asks_before_discarding_it() {
+    let mut app = app(Box::new(Discard));
+    draw(&mut app);
+    app.handle_event(&click_at(5, 4)).expect("click");
+    app.handle_event(&click_at(5, 4)).expect("double click");
+    app.handle_event(&key(KeyCode::Char('c'), KeyModifiers::NONE)).expect("compose");
+    app.handle_event(&Event::Paste("draft".to_owned())).expect("paste");
+
+    let press = |app: &mut App, code| app.handle_event(&key(code, KeyModifiers::NONE)).expect("key");
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.mode, Mode::Compose);
+    let rows = draw(&mut app);
+    assert!(rows.iter().any(|r| r.contains("discard comment? y discard")), "{rows:?}");
+    assert!(rows.iter().any(|r| r.contains("draft")), "the draft stays visible: {rows:?}");
+
+    // Neither a second Esc nor Enter nor a stray letter loses or changes the draft.
+    press(&mut app, KeyCode::Char('x'));
+    press(&mut app, KeyCode::Enter);
+    assert_eq!(app.mode, Mode::Compose);
+    assert_eq!(app.compose.value(), "draft");
+    press(&mut app, KeyCode::Esc);
+    assert_eq!(app.mode, Mode::Compose);
+    press(&mut app, KeyCode::Char('x'));
+    assert_eq!(app.compose.value(), "draftx", "esc returned to editing");
+
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('n'));
+    assert_eq!(app.mode, Mode::Compose);
+    assert_eq!(app.compose.value(), "draftx", "n returned to editing");
+
+    press(&mut app, KeyCode::Esc);
+    press(&mut app, KeyCode::Char('y'));
+    assert_eq!(app.mode, Mode::Browse);
+    assert_eq!(app.open.store.len(), 0, "the draft was discarded, not saved");
+}
+
+#[test]
+fn esc_closes_at_once_when_there_is_nothing_to_lose() {
+    let mut app = app(Box::new(Discard));
+    draw(&mut app);
+    app.handle_event(&click_at(5, 4)).expect("click");
+    app.handle_event(&click_at(5, 4)).expect("double click");
+    app.handle_event(&key(KeyCode::Char('c'), KeyModifiers::NONE)).expect("compose");
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+    assert_eq!(app.mode, Mode::Browse);
+}
+
+#[test]
+fn esc_on_an_edit_asks_only_once_the_body_changed() {
+    let mut app = app(Box::new(Discard));
+    app.add_block_annotation(0, Kind::Comment, "body".to_owned()).expect("annotation");
+    app.edit_selected_annotation();
+    assert!(matches!(app.mode, Mode::Edit(_)));
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+    assert_eq!(app.mode, Mode::Browse, "an untouched edit closes at once");
+
+    app.edit_selected_annotation();
+    app.handle_event(&key(KeyCode::Char('!'), KeyModifiers::NONE)).expect("type");
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+    assert!(matches!(app.mode, Mode::Edit(_)), "a changed edit asks first");
+    let rows = draw(&mut app);
+    assert!(rows.iter().any(|r| r.contains("discard edit? y discard")), "{rows:?}");
+    app.handle_event(&key(KeyCode::Char('y'), KeyModifiers::NONE)).expect("yes");
+    assert_eq!(app.mode, Mode::Browse);
+    assert_eq!(app.open.store.placed().first().expect("note").annotation.body, "body");
+}
+
+#[test]
+fn a_paste_during_the_discard_question_returns_to_editing() {
+    let mut app = app(Box::new(Discard));
+    draw(&mut app);
+    app.handle_event(&click_at(5, 4)).expect("click");
+    app.handle_event(&click_at(5, 4)).expect("double click");
+    app.handle_event(&key(KeyCode::Char('c'), KeyModifiers::NONE)).expect("compose");
+    app.handle_event(&Event::Paste("draft".to_owned())).expect("paste");
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+    app.handle_event(&Event::Paste(" more".to_owned())).expect("paste");
+    app.handle_event(&key(KeyCode::Char('y'), KeyModifiers::NONE)).expect("type");
+    assert_eq!(app.mode, Mode::Compose);
+    assert_eq!(app.compose.value(), "draft morey");
+}
+
+#[test]
 fn roaming_moves_by_row_so_a_selection_can_start_mid_block() {
     // A paragraph with a hard break (two rows), then a list: in block mode `j` from the top lands on "- one",
     // roaming lands on "second line" of the same block.
@@ -685,6 +902,486 @@ fn e_moves_to_the_end_of_the_word_even_from_the_end_of_the_last_one() {
     press(&mut app, KeyCode::Char('e'));
     press(&mut app, KeyCode::Enter);
     assert_eq!(pending_text(&app), Some("first"), "e extends a selection too");
+}
+
+/// A paragraph with a hard break (two rows of "alpha beta" text), then a list.
+fn two_row_paragraph_app() -> App {
+    let source = DocumentSource::new(
+        "alpha beta gamma\\\nsecond line\n\n- one\n- two\n".to_owned(),
+        "doc.md",
+        true,
+        Provenance::Stdin,
+    );
+    let mut app = App::open(source, 60, Box::new(Discard)).expect("app opens");
+    app.data_dir = scratch_data_dir();
+    draw(&mut app);
+    app
+}
+
+#[test]
+fn dragging_across_a_hanging_row_from_its_indent_selects_only_its_text() {
+    let source = DocumentSource::new(
+        "- alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron\n".to_owned(),
+        "doc.md",
+        true,
+        Provenance::Stdin,
+    );
+    let mut app = App::open(source, 60, Box::new(Discard)).expect("app opens");
+    app.data_dir = scratch_data_dir();
+    draw_sized(&mut app, 60, 20);
+    let block = &app.open.layout.blocks[0];
+    let row = block.rows.get(1).expect("the item wraps");
+    let visible = row.line.to_string();
+    assert!(visible.starts_with("  "), "{visible:?}");
+    assert_ne!(visible.trim_start(), "");
+    let (doc, y) = (app.geometry.doc, app.geometry.doc.y + u16::try_from(block.first_row + 1).expect("row"));
+    let end = doc.x + u16::try_from(row.cells.len() - 1).expect("width");
+    click(&mut app, MouseEventKind::Down(MouseButton::Left), doc.x, y);
+    click(&mut app, MouseEventKind::Drag(MouseButton::Left), end, y);
+    click(&mut app, MouseEventKind::Up(MouseButton::Left), end, y);
+    assert_eq!(selected_text(&app), Some(visible.trim_start()));
+}
+
+fn press_char(app: &mut App, c: char) {
+    app.handle_event(&key(KeyCode::Char(c), KeyModifiers::NONE)).expect("key");
+}
+
+fn selected_text(app: &App) -> Option<&str> {
+    let pending = app.pending.as_ref()?;
+    app.open.doc.source.get(pending.range.clone())
+}
+
+#[test]
+fn e_extends_a_selection_to_each_word_end_including_its_last_character() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'e');
+    assert_eq!(app.cursor, (0, 4));
+    press_char(&mut app, 'e');
+    assert_eq!(app.cursor, (0, 9));
+    app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE)).expect("enter");
+    assert_eq!(selected_text(&app), Some("alpha beta"));
+}
+
+#[test]
+fn word_motions_count_a_wide_character_as_two_columns() {
+    let source =
+        DocumentSource::new("日本語 テキスト abc def\n".to_owned(), "doc.md", true, Provenance::Stdin);
+    let mut app = App::open(source, 60, Box::new(Discard)).expect("app opens");
+    app.data_dir = scratch_data_dir();
+    draw(&mut app);
+    press_char(&mut app, 'i');
+    press_char(&mut app, 'w');
+    assert_eq!(app.cursor, (0, 7));
+    press_char(&mut app, 'e');
+    assert_eq!(app.cursor, (0, 14));
+    press_char(&mut app, 'w');
+    assert_eq!(app.cursor, (0, 16));
+    press_char(&mut app, 'b');
+    assert_eq!(app.cursor, (0, 7));
+}
+
+#[test]
+fn a_word_starts_after_an_ideographic_space() {
+    let source = DocumentSource::new("a\u{3000}b c\n".to_owned(), "doc.md", true, Provenance::Stdin);
+    let mut app = App::open(source, 60, Box::new(Discard)).expect("app opens");
+    app.data_dir = scratch_data_dir();
+    draw(&mut app);
+    press_char(&mut app, 'i');
+    press_char(&mut app, 'w');
+    assert_eq!(app.cursor, (0, 3));
+}
+
+#[test]
+fn e_at_the_last_word_end_of_a_row_stays_put() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'i');
+    for _ in 0..5 {
+        press_char(&mut app, 'e');
+    }
+    assert_eq!(app.cursor, (0, 15));
+}
+
+#[test]
+fn shift_v_selects_the_whole_row_whatever_the_column() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'i');
+    press_char(&mut app, 'w');
+    press_char(&mut app, 'V');
+    app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE)).expect("enter");
+    assert_eq!(selected_text(&app), Some("alpha beta gamma"));
+}
+
+#[test]
+fn line_selection_extends_by_whole_rows_in_either_direction() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'V');
+    press_char(&mut app, 'j');
+    app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE)).expect("enter");
+    assert_eq!(selected_text(&app), Some("alpha beta gamma\\\nsecond line"));
+    assert_eq!(app.pending.as_ref().map(|p| p.at), Some((0, 0)));
+
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("clear");
+    press_char(&mut app, 'V');
+    press_char(&mut app, 'k');
+    press_char(&mut app, 'V');
+    assert_eq!(selected_text(&app), Some("alpha beta gamma\\\nsecond line"), "V finishes it too");
+    assert_eq!(app.pending.as_ref().map(|p| p.at), Some((0, 0)), "the toolbar anchors at the start");
+}
+
+#[test]
+fn a_and_d_mark_the_selected_block_directly() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'a');
+    press_char(&mut app, 'j');
+    press_char(&mut app, 'd');
+    let kinds: Vec<Kind> = app.open.store.placed().iter().map(|p| p.annotation.anchor.kind()).collect();
+    assert_eq!(kinds, [Kind::LooksGood, Kind::Delete]);
+    assert!(app.pending.is_none(), "no toolbar is left waiting");
+}
+
+#[test]
+fn a_and_d_mark_a_selection_still_being_extended() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'e');
+    press_char(&mut app, 'a');
+    let placed = app.open.store.placed();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].kind(), Kind::LooksGood);
+    assert_eq!(app.open.doc.source.get(placed[0].range.clone()), Some("alpha"));
+    drop(placed);
+    assert!(app.selection.is_none() && app.pending.is_none(), "nothing is left waiting");
+
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'V');
+    press_char(&mut app, 'd');
+    let placed = app.open.store.placed();
+    assert_eq!(placed.len(), 1);
+    assert_eq!(placed[0].kind(), Kind::Delete);
+    assert_eq!(app.open.doc.source.get(placed[0].range.clone()), Some("alpha beta gamma"));
+}
+
+#[test]
+fn c_comments_on_a_selection_still_being_extended_and_esc_returns_to_its_toolbar() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'e');
+    press_char(&mut app, 'c');
+    assert_eq!(app.mode, Mode::Compose);
+    assert_eq!(selected_text(&app), Some("alpha"));
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+    assert_eq!(selected_text(&app), Some("alpha"), "the toolbar is back for the selection");
+}
+
+#[test]
+fn marking_a_selection_that_never_moved_selects_nothing() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'a');
+    assert!(app.open.store.placed().is_empty());
+    assert!(app.selection.is_none());
+    assert_eq!(app.status, None, "the visual hint must not outlive the selection");
+}
+
+#[test]
+fn the_visual_hint_names_only_the_bound_toolbar_keys() {
+    let mut app = two_row_paragraph_app();
+    app.keys = toml::from_str("comment = []\n").expect("keys");
+    press_char(&mut app, 'v');
+    assert!(app.status.as_deref().is_some_and(|s| s.contains(" a/d to act")), "{:?}", app.status);
+}
+
+#[test]
+fn a_key_that_does_nothing_during_a_mouse_drag_keeps_the_selection() {
+    let mut app = two_row_paragraph_app();
+    let doc = app.geometry.doc;
+    click(&mut app, MouseEventKind::Down(MouseButton::Left), doc.x, doc.y);
+    click(&mut app, MouseEventKind::Drag(MouseButton::Left), doc.x + 3, doc.y);
+    press_char(&mut app, 'z');
+    click(&mut app, MouseEventKind::Up(MouseButton::Left), doc.x + 3, doc.y);
+    assert_eq!(selected_text(&app), Some("alph"));
+}
+
+#[test]
+fn y_copies_a_selection_still_being_extended_and_keeps_it_selected() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'V');
+    press_char(&mut app, 'y');
+    assert_eq!(app.status.as_deref(), Some("copied"));
+    assert_eq!(selected_text(&app), Some("alpha beta gamma"));
+    assert!(app.open.store.placed().is_empty());
+}
+
+#[test]
+fn y_on_a_selection_that_never_moved_copies_nothing() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'y');
+    assert!(app.selection.is_none() && app.pending.is_none());
+    assert_eq!(app.status, None);
+}
+
+#[test]
+fn the_visual_hint_names_the_copy_key_only_when_selecting_does_not_copy() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'v');
+    assert!(app.status.as_deref().is_some_and(|s| s.contains(" a/c/d to act")), "{:?}", app.status);
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+    app.ui.copy_on_select = false;
+    press_char(&mut app, 'v');
+    assert!(app.status.as_deref().is_some_and(|s| s.contains(" a/c/d/y to act")), "{:?}", app.status);
+}
+
+#[test]
+fn ctrl_a_marks_nothing() {
+    let mut app = two_row_paragraph_app();
+    app.handle_event(&key(KeyCode::Char('a'), KeyModifiers::CONTROL)).expect("ctrl+a");
+    assert!(app.open.store.placed().is_empty());
+}
+
+#[test]
+fn ctrl_d_marks_nothing_on_a_selection_being_extended() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'e');
+    app.handle_event(&key(KeyCode::Char('d'), KeyModifiers::CONTROL)).expect("ctrl+d");
+    assert!(app.open.store.placed().is_empty());
+    assert!(app.selection.is_some(), "the selection keeps growing");
+}
+
+#[test]
+fn a_mark_bound_to_ctrl_still_fires_on_a_block_and_on_a_selection() {
+    let mut app = two_row_paragraph_app();
+    app.keys = toml::from_str("looks-good = [\"ctrl+z\"]\n").expect("keys");
+    app.handle_event(&key(KeyCode::Char('z'), KeyModifiers::CONTROL)).expect("ctrl+z");
+    assert_eq!(app.open.store.len(), 1);
+
+    let mut app = two_row_paragraph_app();
+    app.keys = toml::from_str("delete = [\"ctrl+d\"]\n").expect("keys");
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'e');
+    app.handle_event(&key(KeyCode::Char('d'), KeyModifiers::CONTROL)).expect("ctrl+d");
+    assert_eq!(app.open.store.len(), 1);
+}
+
+#[test]
+fn a_motion_bound_to_a_mark_key_still_moves_a_selection() {
+    let mut app = two_row_paragraph_app();
+    app.keys = toml::from_str("word-end = [\"a\"]\n").expect("keys");
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'a');
+    assert_eq!(app.cursor, (0, 4));
+    assert!(app.open.store.placed().is_empty());
+    assert!(app.selection.is_some_and(|s| s.dragging), "still extending");
+}
+
+#[test]
+fn repeating_a_mark_on_a_block_adds_nothing() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'a');
+    press_char(&mut app, 'a');
+    assert_eq!(app.open.store.len(), 1);
+    assert_eq!(app.status.as_deref(), Some("looks good already saved"));
+    assert!(app.pending.is_none(), "no toolbar is left waiting");
+
+    app.open.store.resolve_all(&app.open.doc);
+    press_char(&mut app, 'a');
+    assert_eq!(app.open.store.len(), 1, "a mark reloaded from disk counts too");
+
+    press_char(&mut app, 'd');
+    assert_eq!(app.open.store.len(), 2, "the other mark is a different note");
+}
+
+#[test]
+fn repeating_a_mark_on_the_same_selection_adds_nothing() {
+    let mut app = two_row_paragraph_app();
+    for _ in 0..2 {
+        press_char(&mut app, 'i');
+        press_char(&mut app, '0');
+        press_char(&mut app, 'v');
+        press_char(&mut app, 'e');
+        app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE)).expect("enter");
+        press_char(&mut app, 'a');
+    }
+    assert_eq!(app.open.store.len(), 1);
+}
+
+#[test]
+fn the_footer_names_no_browse_keys_while_a_text_box_is_open() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'c');
+    let screen = draw(&mut app).join("\n");
+    assert!(!screen.contains("· d delete") && !screen.contains("esc clear"), "{screen}");
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+
+    press_char(&mut app, 'a');
+    app.handle_event(&key(KeyCode::Tab, KeyModifiers::NONE)).expect("tab");
+    let screen = draw(&mut app).join("\n");
+    assert!(screen.contains("e edit"), "the rail names its keys: {screen}");
+    press_char(&mut app, 'e');
+    let screen = draw(&mut app).join("\n");
+    assert!(!screen.contains("e edit"), "{screen}");
+}
+
+#[test]
+fn a_footer_too_long_for_one_row_flows_upward_and_loses_nothing() {
+    let mut app = two_row_paragraph_app();
+    let rows = draw_sized(&mut app, 140, 20);
+    assert_eq!(20 - app.geometry.doc.bottom(), 1, "one row while it fits: {rows:#?}");
+
+    let rows = draw_sized(&mut app, 60, 20);
+    let height = 20 - app.geometry.doc.bottom();
+    assert!(height > 1, "{rows:#?}");
+    let footer: Vec<String> = rows.iter().skip(usize::from(20 - height)).cloned().collect();
+    let text = footer.join("\n");
+    for expected in ["i move", "v select", "q quit"] {
+        assert!(text.contains(expected), "{expected} missing from {text}");
+    }
+    assert!(
+        footer.last().is_some_and(|last| last.trim_start().starts_with("doc.md · 0 annotations · block 1/")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_footer_that_grows_keeps_the_marked_block_in_view() {
+    let mut app = long_app();
+    let mut footer_grew = false;
+    for block in 0..app.open.doc.blocks.len() {
+        app.status = None;
+        draw_sized(&mut app, 127, 11);
+        app.select_block(block);
+        draw_sized(&mut app, 127, 11);
+        let rendered = &app.open.layout.blocks[block];
+        let last = rendered.first_row + rendered.rows.len() - 1;
+        let before = app.geometry.doc.height;
+        let shown_before = last < app.scroll + usize::from(before);
+        press_char(&mut app, 'a');
+        draw_sized(&mut app, 127, 11);
+        footer_grew |= app.geometry.doc.height < before;
+        if shown_before {
+            let shown = last < app.scroll + usize::from(app.geometry.doc.height);
+            assert!(shown, "block {block}: row {last} left the view at scroll {}", app.scroll);
+        }
+    }
+    assert!(footer_grew, "the status never grew the footer, so this tested nothing");
+}
+
+#[test]
+fn a_footer_that_grows_leaves_a_block_the_reader_scrolled_away_from() {
+    let mut app = long_app();
+    draw_sized(&mut app, 127, 11);
+    app.scroll_by(6);
+    let scroll = app.scroll;
+    let before = app.geometry.doc.height;
+    app.set_status("a status long enough to push the key hints up onto a row of their own".to_owned());
+    draw_sized(&mut app, 127, 11);
+    assert!(app.geometry.doc.height < before, "the status grew the footer");
+    assert_eq!(app.scroll, scroll);
+}
+
+#[test]
+fn a_footer_that_grows_keeps_the_toolbar_on_screen() {
+    let mut app = long_app();
+    draw_sized(&mut app, 127, 11);
+    app.select_block(4);
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'e');
+    app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE)).expect("enter");
+    draw_sized(&mut app, 127, 11);
+    assert!(app.geometry.toolbar.is_some());
+    app.set_status("a status long enough to push the key hints up onto a row of their own".to_owned());
+    draw_sized(&mut app, 127, 11);
+    assert!(app.geometry.toolbar.is_some(), "the selection is still waiting for an action");
+}
+
+#[test]
+fn a_pane_too_narrow_for_the_document_still_draws() {
+    let mut app = two_row_paragraph_app();
+    draw_sized(&mut app, 0, 5);
+    assert_eq!(app.geometry.doc.width, 0);
+}
+
+fn long_app() -> App {
+    let text = (1..=12).map(|n| format!("para {n}")).collect::<Vec<_>>().join("\n\n");
+    let source = DocumentSource::new(text, "doc.md", true, Provenance::Stdin);
+    let mut app = App::open(source, 60, Box::new(Discard)).expect("app opens");
+    app.data_dir = scratch_data_dir();
+    app
+}
+
+#[test]
+fn a_resize_that_clears_the_selection_sizes_the_footer_without_it() {
+    let mut app = two_row_paragraph_app();
+    draw_sized(&mut app, 100, 20);
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'e');
+    app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE)).expect("enter");
+    draw_sized(&mut app, 100, 20);
+    assert!(app.pending.is_some());
+    draw_sized(&mut app, 60, 20);
+    assert!(app.pending.is_none(), "the reflow cleared it");
+    let height = app.geometry.doc.height;
+    draw_sized(&mut app, 60, 20);
+    assert_eq!(app.geometry.doc.height, height);
+}
+
+#[test]
+fn the_footer_stops_at_three_rows() {
+    let mut app = two_row_paragraph_app();
+    draw_sized(&mut app, 24, 20);
+    assert_eq!(20 - app.geometry.doc.bottom(), 3);
+}
+
+#[test]
+fn esc_from_a_block_comment_returns_to_the_block_not_to_a_toolbar() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'c');
+    assert_eq!(app.mode, Mode::Compose);
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+    assert_eq!(app.mode, Mode::Browse);
+    assert!(app.pending.is_none());
+    let rows = draw(&mut app);
+    assert!(!rows.iter().any(|r| r.contains("looks good (a)")), "{rows:#?}");
+}
+
+#[test]
+fn discarding_a_block_comment_returns_to_the_block_not_to_a_toolbar() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'c');
+    press_char(&mut app, 'x');
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+    press_char(&mut app, 'y');
+    assert!(app.pending.is_none());
+}
+
+#[test]
+fn esc_from_a_comment_on_a_selection_or_double_click_keeps_its_toolbar() {
+    let mut app = two_row_paragraph_app();
+    press_char(&mut app, 'v');
+    press_char(&mut app, 'e');
+    app.handle_event(&key(KeyCode::Enter, KeyModifiers::NONE)).expect("enter");
+    press_char(&mut app, 'c');
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+    assert!(app.pending.is_some(), "a keyboard selection goes back to its toolbar");
+
+    let mut app = two_row_paragraph_app();
+    app.handle_event(&click_at(5, 2)).expect("click");
+    app.handle_event(&click_at(5, 2)).expect("double click");
+    assert!(app.pending.is_some(), "the double click offered the toolbar");
+    press_char(&mut app, 'c');
+    app.handle_event(&key(KeyCode::Esc, KeyModifiers::NONE)).expect("esc");
+    assert!(app.pending.is_some(), "a double-clicked block goes back to its toolbar");
+}
+
+#[test]
+fn a_document_key_wins_over_looks_good_and_delete_on_a_block() {
+    let mut app = two_row_paragraph_app();
+    app.keys = toml::from_str("looks-good = [\"j\"]\n").expect("a config from before a was live on blocks");
+    press_char(&mut app, 'j');
+    assert_eq!(app.selected, 1, "j still moves down");
+    assert!(app.open.store.placed().is_empty(), "and marks nothing");
 }
 
 #[test]
@@ -947,8 +1644,8 @@ fn rebound_movement_keys_move_and_the_footer_names_them() {
     keys(&mut app, &[KeyCode::Esc, KeyCode::Char('k')]);
     assert_eq!(app.selected, 1);
     app.roam = true;
-    let footer = draw(&mut app).pop().expect("footer");
-    assert!(footer.contains("jkl; move"), "{footer:?}");
+    let screen = draw(&mut app).join("\n");
+    assert!(screen.contains("jkl; move"), "{screen}");
 }
 
 /// An unbound action leaves no bare label behind in the footer.
@@ -956,16 +1653,15 @@ fn rebound_movement_keys_move_and_the_footer_names_them() {
 fn an_unbound_action_drops_out_of_the_footer() {
     let mut app = app(Box::new(Discard));
     app.keys = toml::from_str("quit = []\n").expect("keys");
-    let footer = draw(&mut app).pop().expect("footer");
-    assert!(footer.contains("S send+quit "), "{footer:?}");
-    assert!(!footer.contains("quit · ") && !footer.contains(" · quit"), "{footer:?}");
+    let screen = draw(&mut app).join("\n");
+    assert!(screen.contains("S send+quit "), "{screen}");
+    assert!(!screen.contains("quit · ") && !screen.contains(" · quit"), "{screen}");
 }
 
 /// A ctrl binding whose letter is also a plain binding earlier in the context still runs.
 #[test]
 fn a_ctrl_binding_beats_the_plain_key_it_shares_a_letter_with() {
     let mut app = app(Box::new(Discard));
-    // `up` comes before `bottom` in the document, and its plain `k` matches ctrl+k too.
     app.keys = toml::from_str("bottom = [\"ctrl+k\"]\n").expect("keys");
     app.handle_event(&Event::Key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL))).expect("key");
     assert_eq!(app.selected, 1, "ctrl+k goes to the last block instead of up");

@@ -100,11 +100,12 @@ dimmed. The keys also work without opening the menu.
 
 | Where | Keys |
 |---|---|
-| anywhere | `?` list the keys that work in this review (`/` filters it); `Tab` cycle tree · document · notes, landing on the note nearest the selection; `C` general comment; `E` send; `t` tree; `r` reload; `o` open the file in `$EDITOR`; `q` quit |
+| anywhere | `?` list the keys that work in this review (`/` filters it); `Tab` cycle tree · document · notes, landing on the note nearest the selection; `C` general comment; `E` send; `P` choose the Pi to send to; `t` tree; `r` reload; `o` open the file in `$EDITOR`; `q` quit |
 | reply review | `S` send and close |
 | gated review | `A` approve; `E` send and finish; `q` dismiss |
-| document | `j`/`k` block, or row in a table, or item in a list; `c` comment on the block, row or item (double-click for a whole table or list); `a` 👍 it; `x` clear its annotations (a row's or item's alone); `X` clear every annotation on the document, after a `y`; `v` select with `hjkl` `w` `b` `0` `$`, `Enter` to finish; `V` select whole rows; `i` move the cursor with those keys first, then `v` to select from there; `/` search the document text (not notes), `n`/`N` next/previous match, `Esc` clears the highlight; `I`/`D` attach or remove an image on the block's note; `→` or `l` notes |
+| document | `j`/`k` block, or row in a table, or item in a list; `c` comment on the block, row or item (double-click for a whole table or list); `a` 👍 it; `d` mark it for deletion; `x` clear its annotations (a row's or item's alone); `X` clear every annotation on the document, after a `y`; `v` select with `hjkl` `w` `b` `e` `0` `$`, then `a`, `c` or `d` to act on it, `y` to copy it, or `Enter` for the toolbar; `V` select whole rows; `i` move the cursor with those keys first, then `v` to select from there; `/` search the document text (not notes), `n`/`N` next/previous match, `Esc` clears the highlight; `I`/`D` attach or remove an image on the block's note; `→` or `l` notes |
 | toolbar | `a` looks good · `c` comment · `d` delete · `y` copy · `Esc` |
+| comment box | `Enter` save; `Shift+Enter`, `Alt+Enter` or `Ctrl+J` new line; `↑`/`↓` move by display row; `Ctrl+←`/`Ctrl+→`, `Alt+←`/`Alt+→` or `Alt+B`/`Alt+F` jump by word; `Ctrl+A`/`Ctrl+E` line start/end; `Ctrl+W`, `Alt+Backspace` or `Ctrl+Backspace` delete the previous word; `Alt+D` or `Ctrl+Delete` delete the next word; `Ctrl+U` or `Cmd+Backspace` delete to line start (at the start, join the line above), `Ctrl+K` to line end; `Esc` cancel, asking first if the text changed |
 | notes | `j`/`k`; `←`, `h` or `Esc` document; `e` edit; `x` remove (asks first; so does `x` on a block); `I` attach an image, `D` remove the last; click a bubble; `Enter` edits a comment or opens a thread; `u` marks a note unread or read; `n`/`N` next/previous unread |
 | comment input (attached) | `Enter` saves a comment · `Ctrl-T` saves it as a thread |
 | notes (attached) | `Ctrl-T` makes a comment a thread, or retries a failed or interrupted turn · `Ctrl-R` resolves or unresolves a thread |
@@ -112,6 +113,7 @@ dimmed. The keys also work without opening the menu.
 | file/folder review | `E` send new · `m` review menu (`R` resend all · `F` finish review · `U` undo · `H` archive) |
 | folder review | `Ctrl+P` open a file by name, including in collapsed folders: type, `↑`/`↓` or click, `Enter`, `Esc` |
 | tree | `j`/`k`; `Enter` open; `.` show/hide dot-prefixed entries (`.agents/`, `.github/`); `E` sends new notes across all reviewed files, including collapsed folders |
+| code review | `v` select, `v` again to end; `c` comment; `s` suggest code; `C` note on the file; `]`/`[` hunk; `n`/`N` file; `h`/`l` old/new side; `u` split/unified; `w` wrap; `f` files; `r` read the diff again; `?` keys |
 
 These are the defaults; every key can be rebound under `[keys]` (see [Keys](#keys)).
 
@@ -166,6 +168,42 @@ part of the review and are sent whether or not its folder is listed.
 name are told apart, and opening one expands the tree down to it. It follows the tree's
 hidden-entries setting and skips the same folders the tree does.
 
+## Code review
+
+```sh
+plannotator-tui review                 # uncommitted changes in this repository
+plannotator-tui review --staged        # only what is staged
+plannotator-tui review --base main     # everything since this branch left main
+plannotator-tui review --commit 1a2b3c # one commit
+plannotator-tui review ../other-repo   # another repository
+```
+
+`review` opens a git diff. Move with `j`/`k`, `]`/`[` for the next or previous hunk, and
+`n`/`N` for the next or previous file. `h` and `l` go to the old and new side of a line.
+`v` starts a selection and a second `v` ends it. Then:
+
+- `c` writes a comment on the lines.
+- `s` writes a suggestion: the box opens with the new lines, so you edit the code you want.
+- `C` writes a note on the whole file.
+
+Notes appear in the rail on the right, grouped by file, and a mark in the diff shows their
+lines. Sent notes get a dimmer mark. `Tab` moves to the rail; `j`/`k` there moves to a
+note and the diff moves with it; `e` edits and `x` removes it.
+
+`E` sends the new notes, `S` sends them and closes, and `P` picks the Pi session to send
+to. Sends go to the same place a document review's do (Herdr pane, Rex, Pi or the
+clipboard), and are kept in the feedback archive. `q` asks first when notes are unsent.
+`m` opens the Review menu: `R` resend all, `F` finish review, `U` undo.
+
+`r` reads the diff again after you or the agent change files. Notes follow their lines.
+A note whose lines changed goes to the **Outdated** group at the end of the rail; it is
+still sent, marked as outdated. `u` switches between split and unified view, `w` wraps
+long lines, `f` lists the changed files and `?` shows every key.
+
+A Pi session can leave notes on the diff too (see [Pi](#pi)). Notes are saved with the
+other annotations, one record per repository and scope. Code review is not available on
+Windows yet.
+
 ## Inside Herdr
 
 Install [Herdr Annotate](https://github.com/plannotator/herdr-annotate); it bundles this binary,
@@ -195,6 +233,23 @@ one; without the flag the picker comes first, as it always has.
 code block. Send goes to the agent in that pane, as it does for a reply; a pane with no agent
 copies instead. `--print` writes the document to stdout instead of opening a pane. Herdr
 Annotate ships it as the `annotate.terminal` action with no default key.
+
+`plannotator-tui herdr review [--staged | --base REF | --commit SHA]` opens a [code
+review](#code-review) of the focused pane's git repository (else the workspace's folder) in a
+pane. Send goes to the agent in that pane. A folder that is not in a repository, or has no
+changes to review, fails before any pane opens. The development manifest has it as the
+`review` action with no default key, on macOS and Linux.
+
+A Claude Code session is looked up in `CLAUDE_CONFIG_DIR`, else `~/.claude`. An agent's own
+`CLAUDE_CONFIG_DIR` doesn't reach a pane Herdr opens, so if you run several profiles, list
+them to have them searched for a session Herdr identifies by id:
+
+```toml
+[last]
+claude_profile_dirs = ["~/.claude-max", "~/.claude-work"]
+```
+
+Finding a session by pid or folder still uses only the first two.
 
 `plannotator-tui config` prints the file's path and the values in effect. The `herdr/`
 directory in this repo is the development manifest; users should install Herdr Annotate.
@@ -253,6 +308,14 @@ All three default to `0`, which fills the terminal as before. The margin and `ma
 yield before the app drops below 80 columns, so a narrow pane keeps its notes rail; a
 narrow pane also lets the document shrink below `doc_width`.
 
+The comment box is 64 columns wide. `comment_width` changes that, down to a minimum of 38,
+and a narrower pane still narrows it:
+
+```toml
+[ui]
+comment_width = 72
+```
+
 A mouse selection is copied to the clipboard when you release the button. To leave the
 clipboard alone, as with Herdr's `ui.copy_on_select = false`, turn it off and press `y` on
 the selection when you want a copy:
@@ -286,10 +349,10 @@ screen show your keys. `plannotator-tui config` prints every action with its key
 | Action | Default | Does |
 |---|---|---|
 | `up` `down` `left` `right` | `k` `j` `h` `l`, arrows | move; `right` in the document goes to the notes and `left` in the notes comes back; `right` in the tree opens |
-| `word-forward` `word-back` `word-end` | `w` `b` `e` | cursor to the next or previous word, or the end of this one |
+| `word-forward` `word-back` `word-end` | `w` `b` `e` | cursor to the next or previous word's start, or the next word's end |
 | `line-start` `line-end` | `0` `$`, `Home` `End` | cursor to the start or end of the line |
-| `page-down` `page-up` | `ctrl+d` `ctrl+u`, `PageDown` `PageUp` | half a page |
-| `top` `bottom` | `g` `G`, `Home` `End` | first or last block |
+| `page-down` `page-up` | `ctrl+d` `ctrl+u`, `PageDown` `PageUp` | half a page, of the document or the message picker |
+| `top` `bottom` | `g` `G`, `Home` `End` | first or last block, or message in the picker |
 | `confirm` `back` | `Enter` `Esc` | finish, open, run; cancel, close |
 | `quit` `interrupt` | `q` `ctrl+c` | quit |
 | `cycle-focus` | `Tab` | tree · document · notes |
@@ -299,26 +362,239 @@ screen show your keys. `plannotator-tui config` prints every action with its key
 | `open-in-editor` | `o` | edit the open file in `$VISUAL` or `$EDITOR`, then reload it |
 | `quick-open` | `ctrl+p` | find a file by name in a folder review |
 | `review-menu` | `m` | the Review menu |
+| `pick-target` | `P` | choose the Pi session Send goes to (see [Pi](#pi)) |
 | `resend-all` `finish-review` `undo-finish` `archive` | `R` `F` `U` `H` | file and folder review actions |
 | `toggle-hidden` | `.` | show/hide dot-prefixed entries in the tree |
 | `edit` `remove` | `e` `x`, `Delete` | the selected note |
 | `attach-image` `remove-image` | `I` `D` | an image on the selected note, or the selected block's |
-| `visual` `visual-line` `move-cursor` | `v` `V` `i` | select with the cursor, or whole rows; move it first |
+| `visual` `visual-line` `move-cursor` | `v` `V` `i` | select with the cursor, or whole rows; move it first. During a selection the other key switches its shape |
 | `comment` `clear-block` | `c` `x` | on the block; clear its annotations |
 | `clear-all` | `X` | every annotation on the document, after `yes` |
-| `looks-good` `delete` | `a` `d` | toolbar, with `comment`; `looks-good` also 👍s the selected block, row or item |
+| `looks-good` `delete` | `a` `d` | toolbar, with `comment`; also on the selected block, row or item, unless another document action has the key |
 | `copy` | `y` | copy the selection waiting in the toolbar |
 | `yes` `no` | `y` `n`, `Y` `N` | the send-before-quitting, remove and clear-all questions |
-| `help` | `?` | the list of keys that work in this review |
+| `help` | `?` | the list of keys that work in this review; in a code review, every key |
 | `general-comment` | `C` | the general comment on the whole document |
 | `search` `next` `previous` | `/` `n` `N` | search the document; `next`/`previous` step through matches, or through unread notes in the rail |
 | `toggle-unread` | `u` | mark the selected note unread or read |
 | `thread` `resolve` | `ctrl+t` `ctrl+r` | in the notes, with a session attached: make a comment a thread or retry its turn; resolve or unresolve it |
+| `suggest` `file-comment` | `s` `C` | code review: suggest code for the lines; a note on the whole file |
+| `next-hunk` `previous-hunk` `next-file` `previous-file` | `]` `[` `n` `N` | code review: move by hunk or file |
+| `toggle-layout` `toggle-wrap` `toggle-files` | `u` `w` `f` | code review: split or unified view; wrap; the file list |
 
 Actions forwarded by Herdr Mirror default to a split beside the invoking remote
 pane. Mirror does not preserve overlay presentation, and Herdr 0.8.2 opens an
 overlay in its server's active tab, which can differ from the tab you are viewing.
 An explicit `--placement` or `PLANNOTATOR_TUI_PLACEMENT` still takes precedence.
+
+## Rex Annotate
+
+Rex Annotate gives [Rex](https://www.superlogical.com/rex) the same reviews as Herdr Annotate:
+a key opens the focused pane's agent replies, its folder, its git changes, or its output in
+plannotator-tui, and **Send** makes the review the agent's next message:
+`Send 3 new ▸ claude in a1d6db (E)`. Rex has no plugin manifest, so Rex Annotate is a Lua module
+that Rex's config file loads.
+
+```sh
+brew trust plannotator/tap && brew install plannotator/tap/plannotator-tui
+plannotator-tui rex install    # writes ~/.config/rex/plannotator/annotate.lua
+```
+
+Add the line it prints to `~/.config/rex/init.lua`, then reload:
+
+```lua
+require("plannotator.annotate").setup{}
+```
+
+```sh
+rex config reload
+```
+
+`rex install` never edits `init.lua`. It writes the module beside it (in the folder of
+`$REX_CONFIG` when that is set), naming this binary by its full path, because Rex runs actions
+with a bare `PATH`. It then checks the module with `rex config check` against a scratch copy.
+Run it again after upgrading plannotator-tui. `--dry-run` says what it would write;
+`--print` writes the module to stdout instead.
+
+| Key | Action (`rex do …`, palette: Annotate) | Opens |
+|---|---|---|
+| `Shift+Cmd+O` | `annotate_last` | the agent's recent replies |
+| `Alt+Shift+Cmd+O` | `annotate_newest` | the agent's newest reply, with no picker |
+| `Ctrl+Cmd+O` | `annotate_open` | the pane's folder, with a file tree |
+| | `annotate_gate` | the pane's folder, with **Approve** (`A`) |
+| | `annotate_terminal` | the pane's recent output |
+| | `annotate_find` | the newest `.md` file the pane's output names |
+| | `annotate_review` | a [code review](#code-review) of the uncommitted changes in the pane's repository |
+
+Rex for Mac binds none of these keys by default. Change or add keys, or bind none:
+
+```lua
+require("plannotator.annotate").setup{
+  placement = "popup",                       -- default: [rex] placement, else split
+  keys = { annotate_gate = "ctrl+cmd+a", annotate_last = false },
+  -- keys = false binds none; the actions stay in the palette
+}
+```
+
+A review opens in a split to the right of the pane, so the agent stays in view, or in a
+floating popup over the pane's window:
+
+```toml
+# ~/.config/plannotator-tui/config.toml
+[rex]
+placement = "split"   # split (default) | popup
+```
+
+Everything goes through the Rex server, so the app's Remote Control setting can stay off.
+
+### Launchers
+
+The actions run these, and so can a script or an agent. Each opens the review and exits:
+
+```sh
+plannotator-tui rex last [--newest]         # the agent's replies
+plannotator-tui rex open [file.md | folder] # a document, or the pane's folder
+plannotator-tui rex terminal [--lines N]    # the pane's recent output; --print writes it out
+plannotator-tui rex find [--lines N]        # the newest .md file the pane's output names
+plannotator-tui rex review [--staged | --base REF | --commit SHA] # a code review of the pane's repository
+```
+
+The pane is `--block <id>`, else `REX_BLOCK`, so an agent that runs a launcher in its own
+shell reviews itself; that is how it hands you a plan. `--placement split|popup` overrides the
+config. `--paste` puts the feedback in the agent's prompt without pressing Enter and focuses the
+agent's pane, so you can edit it first; the header says `claude prompt in a1d6db`.
+`rex open --gate [--result-file <path>]` adds Approve for a sign-off, as `herdr open --gate` does.
+`rex review` reviews the git repository of the pane's folder, as `herdr review` does: a folder
+that is not in a repository, or has no changes to review, fails before any split opens. Code
+review is not available on Windows yet.
+
+The agent is the one the pane's program reports to Rex (its program status app, such as `pi`
+or `claude-code`), else the one its process is named after. So pi, which runs under `node`,
+gets Send like any other agent. A pane with no agent copies instead. A send waits while Rex
+reports the agent blocked on a permission prompt or a question, as it does in Herdr. It also
+needs the agent to report its state to Rex (Claude Code, Codex and pi do): until it has, the
+review copies instead, since Enter could answer a dialog Rex cannot see, and `--paste` still
+works. Rex does not report its theme to programs, so with a light Rex theme set
+`[ui] theme = "light"`.
+
+## Inside herdr-core
+
+[herdr-core](https://github.com/herdrdev/herdr-core) (`hc`) runs the terminals and
+[herdr-app](https://github.com/herdrdev/herdr-app) is its window. Neither has Herdr's plugins, so
+plannotator-tui is started by a command rather than a manifest. Run it in an hc terminal:
+
+```sh
+plannotator-tui hc last [--newest] [--session <transcript>]   # the agent's replies
+plannotator-tui hc open [file.md | folder]                    # a document, or the terminal's folder
+plannotator-tui hc open plan.md --gate [--result-file <path>] # adds Approve, as `herdr open --gate`
+plannotator-tui hc review [--staged | --base REF | --commit SHA] # a code review of the terminal's repository
+```
+
+Each starts plannotator-tui in a terminal of its own, `annotate-<terminal>`, and shows it in
+herdr-app: over the tab for `overlay` and `popup` (the default), or in a pane beside the focused
+one for `split`, from `--placement` or `[herdr] placement`. The review starts once herdr-app shows
+it: until herdr-app tells a new terminal its colours, the terminal answers a colour query with the
+core's dark default, so asking sooner would draw a dark palette on a light window. herdr-app needs
+a moment to learn of a new terminal, so the launcher asks again for up to 3 s while it answers
+"no running terminal"; any other refusal, or no herdr-app window at all, ends that at once. Then the
+review starts anyway and cannot know your colours: the launcher prints herdr-app's reason and the
+`hc attach` command. Set `[ui] theme` for that case. The terminal is removed when the review
+ends, and hc does not type a note about it into the agent's prompt. One review per terminal at a
+time. `hc review` reviews the git repository of the terminal's folder, as `herdr review` does: a
+folder that is not in a repository, or has no changes to review, fails before any terminal starts.
+
+The terminal is `--terminal <t>` (an address or a name), else `HC_TERMINAL_ID`, so an agent that
+runs a launcher in its own terminal reviews itself; that is how it hands you a plan. The header
+button sends the review to the agent as its next message with `hc send`: `Send 3 new ▸ pi in t7 (E)`.
+A terminal with no agent copies instead.
+
+A send needs the agent to still be the terminal's foreground program and to have reported its state
+to hc (OSC 7501), because Enter could answer a dialog hc cannot see. `hc send` also refuses an agent
+that reports it is blocked, and the review says so and copies; `E` retries.
+
+hc has no exact session for an agent, so `hc last` reads the newest transcript in the agent's folder.
+Another agent in that folder may have written one more recently; `--session` names the right
+transcript. Terminals on another machine and `terminal` reviews (a terminal's recent output) are not
+supported yet. The feedback travels as one argument to `hc send`, so the OS caps its size (128 KiB
+on Linux, about 1 MiB on macOS). A longer review is not sent: the review copies it instead and says
+why.
+
+## Pi
+
+plannotator-tui can send a review to any running [Pi](https://github.com/earendil-works/pi)
+session, and Pi can leave notes in the file you have open. Install the extension once:
+
+```sh
+plannotator-tui pi install   # copies it into ~/.pi/agent/extensions/
+```
+
+Restart your Pi sessions, or run `/reload` in each one. Then:
+
+- **Send to a Pi:** press `P` (`pick-target`) to choose a session: its name, folder, and
+  whether it is busy. Sessions in the review's folder are listed first. Send (`E`) then
+  goes to that session, as a user message. A busy Pi reads it once its current work is done. The
+  last row of the picker goes back to the target the review started with.
+- **Notes from Pi:** Pi gets a `plannotator_tui_note` tool. It quotes text from a file you
+  have open, optionally with a line number, and its note shows up beside that text marked
+  `pi · <session name>`. The note is sent with the rest of your review.
+- `plannotator-tui pi list` lists the sessions; `plannotator-tui pi send --session <id or name>`
+  sends stdin to one.
+
+Each side lists itself in `clients/plannotator-tui/sessions/` in the data folder (see below) and listens on
+127.0.0.1 with a secret token; nothing leaves this computer. The protocol is in
+[`docs/spec-pi-link.md`](docs/spec-pi-link.md) and the extension in
+[`integrations/pi/`](integrations/pi/).
+
+## Any other agent: a delivery command
+
+Herdr, Rex and herdr-core are built in. For anything else, such as tmux, a script or another
+agent's CLI, name a command that takes the feedback on stdin:
+
+```sh
+export PLANNOTATOR_TUI_DELIVER_CMD='tmux load-buffer - && tmux paste-buffer -p -t agent && tmux send-keys -t agent Enter'
+```
+
+or, for every review:
+
+```toml
+# ~/.config/plannotator-tui/config.toml
+[deliver]
+command = "~/bin/send-to-agent"
+```
+
+The environment variable wins over the config. Send (`E`) then runs the command and the header
+names it by its first word: `Send 3 new ▸ cmd · tmux (E)`.
+
+- **How it runs:** the value is one command line for the shell: `sh -c` on macOS and Linux,
+  `cmd /S /C` on Windows. Pipelines, `&&` and variables work. The feedback is on stdin, the
+  same text `E` would copy. `PLANNOTATOR_TUI_REVIEW_PATH` is the file or folder under review,
+  when the review opened one, and the command inherits the review's environment.
+- **The exit status is the outcome:**
+
+  | Exit | Means | The review |
+  |---|---|---|
+  | `0` | delivered | marks the notes sent; the first line on stdout, if any, joins the status |
+  | `75` | the agent cannot take a message now, e.g. it is at a dialog | copies the feedback; `E` retries |
+  | `69` | there is no agent to send to | copies the feedback; `E` retries |
+  | anything else | the send failed | shows the first line of stderr; `E` retries |
+
+  75 and 69 are `EX_TEMPFAIL` and `EX_UNAVAILABLE` from `sysexits.h`. The first line of stderr
+  (else stdout) says why in the status.
+- **It should be quick.** The review waits for the command and stops it after 30 s. A child it
+  leaves running in the background (`cmd &`) does not hold the review up.
+- **Where it sits:** a target that a Herdr, Rex or herdr-core launcher named for this review
+  comes first, because it names one agent for one review. The command replaces the clipboard
+  everywhere else. A gated review (`--gate`) with no launcher still gives its decision to
+  whoever ran it, and `P` can still switch Send to a Pi session.
+
+For Pi, `plannotator-tui pi send` is already such a command (see [Pi](#pi)):
+
+```sh
+PLANNOTATOR_TUI_DELIVER_CMD='plannotator-tui pi send --session my-session' plannotator-tui plan.md
+```
+
+If that session has closed, or no session matches, `pi send` exits 69, so the review copies the
+feedback instead.
 
 ## Agent replies
 
@@ -327,7 +603,9 @@ picker of its recent replies. Hosts: Claude Code, Codex, pi, Oh My Pi, GitHub Co
 Droid, Hermes CLI, OpenCode (1 and 2), Command Code (`cmd`), Antigravity CLI (`agy`). `--host`, `--pid`, `--session <transcript>` (format sniffed when
 no host is named) and `--session-id <id>` (Hermes, OpenCode) override detection; `--stdin`
 reads a document; `--newest` skips the picker and opens the newest reply straight away, with
-`p` still opening the picker on the rest;
+`p` still opening the picker on the rest; the picker offers the 25 newest replies, or as many
+as `pick` under `[last]` in the config file says, also inside Herdr and Rex, and `--pick N` for
+one run;
 `--print` writes the newest reply to stdout and always exits 0 (for hooks and scripts).
 A reply review keeps its annotations in memory only; nothing about it survives the run, but
 the feedback you send or copy is archived like any other (see Feedback archive below).

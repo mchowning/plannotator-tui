@@ -18,7 +18,10 @@ use crate::theme::{Colors, ThemeSetting};
 #[serde(deny_unknown_fields, default)]
 pub(crate) struct Config {
     pub(crate) herdr: HerdrConfig,
+    pub(crate) rex: RexConfig,
+    pub(crate) deliver: DeliverConfig,
     pub(crate) ui: UiConfig,
+    pub(crate) last: LastConfig,
     pub(crate) keys: Keymap,
     pub(crate) colors: Colors,
     pub(crate) threads: ThreadsConfig,
@@ -60,6 +63,8 @@ pub(crate) struct UiConfig {
     /// Copy a mouse selection to the clipboard on release. Off leaves the clipboard alone
     /// until `copy` (`y`) on the waiting selection.
     pub(crate) copy_on_select: bool,
+    /// Widest the comment box gets, borders included; a narrower pane narrows it further.
+    pub(crate) comment_width: u16,
 }
 
 impl Default for UiConfig {
@@ -70,8 +75,35 @@ impl Default for UiConfig {
             max_width: 0,
             doc_width: 0,
             copy_on_select: true,
+            comment_width: 64,
         }
     }
+}
+
+/// How `plannotator-tui last` finds a session and its messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct LastConfig {
+    /// Claude Code config dirs to also search for a known session id, in order, for agents
+    /// whose `CLAUDE_CONFIG_DIR` does not reach this process. `~/` means the home directory.
+    pub(crate) claude_profile_dirs: Vec<String>,
+    /// How many recent messages the picker offers; `--pick` overrides it.
+    pub(crate) pick: usize,
+}
+
+impl Default for LastConfig {
+    fn default() -> Self {
+        Self { claude_profile_dirs: Vec::new(), pick: 25 }
+    }
+}
+
+/// Where feedback goes when no Herdr, Rex or hc launcher named an agent.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct DeliverConfig {
+    /// A command line that takes the feedback on stdin; see `delivery::command`.
+    /// `PLANNOTATOR_TUI_DELIVER_CMD` overrides it.
+    pub(crate) command: Option<String>,
 }
 
 /// How plannotator-tui opens inside Herdr.
@@ -134,6 +166,36 @@ impl FromStr for Placement {
             "split" => Ok(Self::Split),
             "popup" => Ok(Self::Popup),
             other => anyhow::bail!("unknown placement {other:?}; expected overlay, split or popup"),
+        }
+    }
+}
+
+/// How plannotator-tui opens inside Rex.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub(crate) struct RexConfig {
+    pub(crate) placement: RexPlacement,
+}
+
+/// Where a Rex review opens. Rex has no overlay; a popup is a floating layer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RexPlacement {
+    /// A split to the right of the agent's block, so the agent stays in view.
+    #[default]
+    Split,
+    /// A floating layer over the agent's window.
+    Popup,
+}
+
+impl FromStr for RexPlacement {
+    type Err = anyhow::Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s {
+            "split" => Ok(Self::Split),
+            "popup" => Ok(Self::Popup),
+            other => anyhow::bail!("unknown Rex placement {other:?}; expected split or popup"),
         }
     }
 }
@@ -229,11 +291,31 @@ mod tests {
     }
 
     #[test]
+    fn rex_opens_in_a_split_unless_a_popup_is_asked_for_and_has_no_overlay() {
+        assert_eq!(Config::default().rex.placement, RexPlacement::Split);
+        let popup = Config::parse("[rex]\nplacement = \"popup\"\n").expect("parses");
+        assert_eq!(popup.rex.placement, RexPlacement::Popup);
+        assert_eq!(popup.herdr, HerdrConfig::default());
+        let err = Config::parse("[rex]\nplacement = \"overlay\"\n").expect_err("rejected");
+        assert!(err.to_string().contains("overlay"), "{err}");
+        assert!("overlay".parse::<RexPlacement>().is_err());
+    }
+
+    #[test]
     fn partial_file_keeps_other_defaults() {
         let config = Config::parse("[herdr]\nplacement = \"split\"\n").expect("parses");
         assert_eq!(config.herdr.placement, Placement::Split);
         assert_eq!(config.herdr.split_direction, SplitDirection::Right);
         assert_eq!(config.herdr.popup_width, "90%");
+    }
+
+    #[test]
+    fn a_delivery_command_is_optional_and_read_from_deliver() {
+        assert_eq!(Config::default().deliver.command, None);
+        let config = Config::parse("[deliver]\ncommand = \"tmux-send %1\"\n").expect("parses");
+        assert_eq!(config.deliver.command.as_deref(), Some("tmux-send %1"));
+        let shown = config.to_toml().expect("toml");
+        assert!(shown.contains("[deliver]\ncommand = \"tmux-send %1\""), "{shown}");
     }
 
     #[cfg(windows)]
@@ -316,6 +398,25 @@ mod tests {
             Config::parse("[ui]\nhorizontal_margin = 2\nmax_width = 168\ndoc_width = 120\n").expect("parses");
         assert_eq!((config.ui.horizontal_margin, config.ui.max_width, config.ui.doc_width), (2, 168, 120));
         assert_eq!(Config::parse(&config.to_toml().expect("serializes")).expect("parses"), config);
+    }
+
+    #[test]
+    fn claude_profile_dirs_default_to_none_and_are_listed_in_order() {
+        assert_eq!(Config::default().last.claude_profile_dirs, Vec::<String>::new());
+        let config = Config::parse("[last]\nclaude_profile_dirs = [\"~/b\", \"/a\"]\n").expect("parses");
+        assert_eq!(config.last.claude_profile_dirs, ["~/b", "/a"]);
+    }
+
+    #[test]
+    fn comment_width_defaults_to_64_and_can_be_set() {
+        assert_eq!(Config::default().ui.comment_width, 64);
+        assert_eq!(Config::parse("[ui]\ncomment_width = 72\n").expect("parses").ui.comment_width, 72);
+    }
+
+    #[test]
+    fn the_picker_offers_25_messages_unless_set() {
+        assert_eq!(Config::default().last.pick, 25);
+        assert_eq!(Config::parse("[last]\npick = 60\n").expect("parses").last.pick, 60);
     }
 
     #[test]

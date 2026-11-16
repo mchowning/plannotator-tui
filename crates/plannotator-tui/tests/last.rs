@@ -129,6 +129,88 @@ fn claude_config_override_is_used_for_an_exact_id() {
     std::fs::remove_dir_all(root).expect("cleanup");
 }
 
+/// A session kept in `profile`, looked up by id with no `CLAUDE_CONFIG_DIR` and `config` as
+/// the config file. Returns the output and the reply the session ends with.
+fn exact_claude_lookup_in_profile(tag: &str, profile: &str, config: &str) -> (std::process::Output, String) {
+    let root = temp_dir(tag);
+    let home = root.join("home");
+    let cwd = root.join("work tree");
+    let id = "d2fcdbb5-0814-432c-8427-f1fcc75f603d";
+    std::fs::create_dir_all(home.join(".claude/projects")).expect("default config");
+    let transcript = home.join(profile).join("projects/-elsewhere").join(format!("{id}.jsonl"));
+    std::fs::create_dir_all(transcript.parent().expect("parent")).expect("project");
+    std::fs::copy(fixtures().join("claude-code.jsonl"), &transcript).expect("fixture copy");
+    let text = std::fs::read_to_string(&transcript).expect("fixture");
+    let expected = claude::parse_messages(&text, 25)
+        .into_iter()
+        .find(|message| message.role == Role::Assistant)
+        .expect("assistant")
+        .text;
+    std::fs::create_dir_all(&cwd).expect("cwd");
+    let config_file = root.join("config.toml");
+    std::fs::write(&config_file, config).expect("config");
+    let out = bin()
+        .current_dir(&cwd)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env("PLANNOTATOR_TUI_CONFIG", &config_file)
+        .env_remove("CLAUDE_CONFIG_DIR")
+        .env("PLANNOTATOR_TUI_CWD", &cwd)
+        .args(["last", "--host", "claude", "--session-id", id, "--print"])
+        .output()
+        .expect("runs");
+    std::fs::remove_dir_all(root).expect("cleanup");
+    (out, expected)
+}
+
+#[test]
+fn an_exact_claude_id_is_found_in_a_listed_profile_dir() {
+    let (out, expected) = exact_claude_lookup_in_profile(
+        "claude listed profile",
+        "work-profile",
+        "[last]\nclaude_profile_dirs = [\"~/work-profile\"]\n",
+    );
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected.trim_end());
+}
+
+#[test]
+fn an_exact_claude_id_survives_a_config_file_with_an_error() {
+    let (out, expected) =
+        exact_claude_lookup_in_profile("claude broken config", ".claude", "[herdr]\nplacment = \"popup\"\n");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected.trim_end());
+}
+
+#[test]
+fn a_session_not_found_names_the_listed_profile_dir_that_does_not_exist() {
+    let (out, _) = exact_claude_lookup_in_profile(
+        "claude missing profile",
+        ".claude-max",
+        "[last]\nclaude_profile_dirs = [\"~/.claude-gone\"]\n",
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let missing = stderr.split_once("(missing: ").map(|(_, rest)| rest.trim_end()).expect("named");
+    assert!(missing.ends_with(".claude-gone)") && !missing.contains(", "), "{stderr}");
+}
+
+#[test]
+fn a_listed_profile_dir_that_does_not_exist_is_no_error_when_the_session_is_found() {
+    let (out, expected) = exact_claude_lookup_in_profile(
+        "claude found despite missing",
+        ".claude-max",
+        "[last]\nclaude_profile_dirs = [\"~/.claude-gone\", \"~/.claude-max\"]\n",
+    );
+    assert!(out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected.trim_end());
+}
+
+#[test]
+fn an_exact_claude_id_in_an_unlisted_profile_dir_is_not_found() {
+    let (out, _) = exact_claude_lookup_in_profile("claude unlisted profile", ".claude-max", "");
+    assert!(out.stdout.is_empty(), "{}", String::from_utf8_lossy(&out.stdout));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no Claude Code session"));
+}
+
 #[test]
 fn print_reads_a_copilot_session_directory() {
     let dir = fixtures().join("copilot/session-state/aaaa1111-0000-4000-8000-000000000001");
@@ -203,6 +285,47 @@ fn print_writes_the_newest_assistant_message_of_a_pi_session() {
         .expect("runs");
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), expected.trim_end());
+}
+
+#[test]
+fn a_pi_pid_in_the_link_registry_picks_its_session_over_a_newer_one_in_the_same_folder() {
+    let root = temp_dir("pi pid");
+    let cwd = PathBuf::from("/w/two-pis");
+    let bucket = root.join("sessions").join(pi::encoded_dir(&cwd));
+    std::fs::create_dir_all(&bucket).expect("bucket");
+    let session = |name: &str, reply: &str| {
+        let path = bucket.join(format!("{name}.jsonl"));
+        std::fs::write(
+            &path,
+            format!(
+                "{{\"type\":\"session\",\"id\":\"{name}\",\"cwd\":\"/w/two-pis\"}}\n\
+                 {{\"type\":\"message\",\"id\":\"{name}-1\",\"parentId\":null,\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"{reply}\"}}]}}}}\n"
+            ),
+        )
+        .expect("session");
+        path
+    };
+    let focused = session("2026-08-01_focused", "from the focused pi");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    session("2026-08-02_other", "from the other pi");
+    let registry = root.join("registry");
+    std::fs::create_dir_all(registry.join("pi")).expect("registry");
+    let entry = serde_json::json!({ "v": 1, "host": "pi", "id": "focused", "pid": 4242, "cwd": cwd,
+        "transcript": focused, "port": 1, "token": "t", "updated": 1 });
+    std::fs::write(registry.join("pi/focused-4242.json"), entry.to_string()).expect("entry");
+    let last = |pid: &str| {
+        let out = bin()
+            .args(["last", "--host", "pi", "--pid", pid, "--print"])
+            .env("PI_CODING_AGENT_SESSION_DIR", root.join("sessions"))
+            .env("PLANNOTATOR_TUI_SESSIONS_DIR", &registry)
+            .env("PLANNOTATOR_TUI_CWD", &cwd)
+            .output()
+            .expect("runs");
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+    assert_eq!(last("4242"), "from the focused pi");
+    assert_eq!(last("4343"), "from the other pi", "an unregistered pid keeps the folder's newest");
+    std::fs::remove_dir_all(root).ok();
 }
 
 fn newest_pi_reply() -> (PathBuf, String) {

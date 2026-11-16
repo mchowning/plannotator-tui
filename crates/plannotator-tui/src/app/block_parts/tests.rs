@@ -172,16 +172,16 @@ fn j_steps_through_a_lists_items_each_with_its_wrapped_and_nested_rows() {
     highlighted_and_footer(&mut app);
     key(&mut app, KeyCode::Char('j'));
     let (highlighted, footer) = highlighted_and_footer(&mut app);
-    assert_eq!(highlighted, ["- one"]);
+    assert_eq!(highlighted, ["\u{2219} one"]);
     assert!(footer.contains("block 2/3 · item 1/3"), "{footer}");
 
     key(&mut app, KeyCode::Char('j'));
     let highlighted = highlighted_and_footer(&mut app).0;
-    assert!(highlighted.first().is_some_and(|r| r.starts_with("- two")), "{highlighted:?}");
+    assert!(highlighted.first().is_some_and(|r| r.starts_with("\u{2219} two")), "{highlighted:?}");
     assert_eq!(highlighted.len(), 3, "both rows of the wrapped item, and the nested one: {highlighted:?}");
     assert_eq!(
         highlighted.last().map(String::as_str),
-        Some("- nested"),
+        Some("\u{25e6} nested"),
         "a nested item goes with its parent"
     );
 

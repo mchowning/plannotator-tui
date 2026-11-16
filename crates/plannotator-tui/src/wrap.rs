@@ -3,14 +3,20 @@
 //! `tui-markdown` emits one `Line` per logical line and never wraps; the layout needs
 //! exact row counts and the selection needs to know which source byte sits under each
 //! screen column, so both live here. Generic text wrapping — no markdown knowledge.
-//! Reflowing a rendered table is the one shape-aware job, and it lives in `wrap::table`.
+//! Where a line may break is `wrap::breaks`; hanging indents are `wrap::hang`. Reflowing a rendered table is the one
+//! shape-aware job, and it lives in `wrap::table`.
 
+mod breaks;
+mod hang;
 mod table;
 
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use unicode_width::UnicodeWidthChar;
 
+use breaks::token_len;
+
+pub(crate) use hang::{Hang, wrap_line_hanging};
 pub(crate) use table::wrap_table;
 
 /// One screen row: styled text plus, per column, the source byte it came from.
@@ -97,12 +103,10 @@ fn wrap_cells(cells: &[Cell], width: usize) -> Vec<Vec<Cell>> {
     let mut current: Vec<Cell> = Vec::new();
     let mut current_width = 0usize;
 
-    // Tokens are unbreakable runs: a word, or a run of whitespace.
     let mut rest = cells;
     while let Some(first) = rest.first() {
         let is_space = first.ch.is_whitespace();
-        let len = rest.iter().take_while(|c| c.ch.is_whitespace() == is_space).count();
-        let (token, tail) = rest.split_at(len);
+        let (token, tail) = rest.split_at(token_len(rest));
         rest = tail;
         let token_width = cells_width(token);
 
@@ -152,6 +156,12 @@ pub(crate) fn wrap_line(line: &Line<'_>, offsets: &[Option<usize>], width: usize
         .collect()
 }
 
+/// `glyph` across `width` columns, every cell pointing at `offset`.
+pub(crate) fn rule_row(glyph: char, style: Style, offset: Option<usize>, width: usize) -> Row {
+    let line = Line::from(Span::styled(glyph.to_string().repeat(width), style));
+    Row { line, cells: vec![offset; width] }
+}
+
 /// Keep one row; clip anything past `width` (code and tables keep their columns).
 pub(crate) fn clip_line(line: &Line<'_>, offsets: &[Option<usize>], width: usize) -> Row {
     finish_row(clip_cells(cells_of(line, offsets), width), line.style)
@@ -163,11 +173,11 @@ mod tests {
     use super::*;
     use ratatui::style::{Modifier, Stylize};
 
-    fn plain(rows: &[Row]) -> Vec<String> {
+    pub(super) fn plain(rows: &[Row]) -> Vec<String> {
         rows.iter().map(|r| r.line.to_string()).collect()
     }
 
-    fn identity(n: usize) -> Vec<Option<usize>> {
+    pub(super) fn identity(n: usize) -> Vec<Option<usize>> {
         (0..n).map(Some).collect()
     }
 

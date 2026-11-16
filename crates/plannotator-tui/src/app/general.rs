@@ -2,8 +2,8 @@
 
 use anyhow::Result;
 
-use super::compose::Compose;
 use super::{App, Mode};
+use crate::ui::compose::Compose;
 
 impl App {
     /// `C`, or `c` at the quit question: the comment box, holding the general comment

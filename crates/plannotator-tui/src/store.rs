@@ -284,6 +284,17 @@ impl Store {
         })
     }
 
+    /// Credit the newest annotation to `author` (an id such as `pi`) shown as `name`.
+    pub(crate) fn credit_last(&mut self, author: &str, name: &str) -> Result<()> {
+        self.mutate(None, |record| {
+            if let Some(annotation) = record.annotations.last_mut() {
+                annotation.author = Some(author.to_owned());
+                annotation.author_name = Some(name.to_owned());
+            }
+            Ok(())
+        })
+    }
+
     /// Remove every annotation resolved to start inside `within`. Returns how many were removed.
     pub(crate) fn remove_starting_in(&mut self, doc: &Document, within: &Range<usize>) -> Result<usize> {
         let ids: Vec<String> = self

@@ -5,7 +5,6 @@ mod approve;
 mod archive_view;
 mod attached_send;
 mod block_parts;
-mod compose;
 mod disk;
 mod draw;
 mod editor;
@@ -17,6 +16,7 @@ mod images;
 mod input;
 mod keys;
 mod menu;
+mod pi_target;
 mod pick;
 mod poll;
 mod rail;
@@ -99,6 +99,8 @@ enum Mode {
     Keys,
     /// Typing a `/` search query in the footer.
     Search,
+    /// Choosing which running Pi session Send goes to.
+    PickTarget,
 }
 
 /// Which pane keyboard input goes to.
@@ -114,6 +116,8 @@ enum Focus {
 struct Geometry {
     tree: Rect,
     doc: Rect,
+    /// The columns the compose box wrapped its text to this frame; zero when it is not open.
+    compose_wrap: usize,
     /// Toolbar rect and the column span of each item, in screen coordinates.
     toolbar: Option<(Rect, [Range<u16>; 3])>,
     /// Screen rects of the rail bubbles drawn last frame, with their annotation ids.
@@ -146,6 +150,9 @@ struct Pending {
     range: Range<usize>,
     /// Document (row, col) where the selection starts; anchors the toolbar and compose box.
     at: (usize, usize),
+    /// Whether leaving the comment box comes back to the toolbar. A block comment opened
+    /// straight from the document never showed one.
+    has_toolbar: bool,
 }
 
 /// Everything about the open document; swapped wholesale when the tree switches files.
@@ -176,7 +183,7 @@ impl Open {
     }
 }
 
-use self::compose::Compose;
+use crate::ui::compose::Compose;
 
 #[allow(clippy::struct_excessive_bools, reason = "independent toggles, none of them a state machine")]
 pub(crate) struct App {
@@ -194,6 +201,11 @@ pub(crate) struct App {
     /// `t` toggles; `None` means "automatic by width".
     tree_visible: Option<bool>,
     delivery: Box<dyn Delivery>,
+    /// The target the review started with, while Send goes to a Pi picked instead.
+    start_delivery: Option<Box<dyn Delivery>>,
+    /// This review's registry entry and note listener, in an interactive review.
+    pi_link: Option<crate::pi::link::Link>,
+    pi_picker: pi_target::PiPicker,
     send_state: SendState,
     /// What ending the review means; `Gate::Off` unless `--gate` or `--json` asked for a
     /// decision.
@@ -304,6 +316,9 @@ impl App {
             tree_scroll: 0,
             tree_visible: None,
             delivery,
+            start_delivery: None,
+            pi_link: None,
+            pi_picker: pi_target::PiPicker::default(),
             send_state,
             gate: Gate::Off,
             decision: None,
@@ -525,14 +540,36 @@ impl App {
                 self.compose = Compose::default();
             }
             Kind::LooksGood | Kind::Delete => {
-                self.annotate(pending.range, kind, String::new())?;
+                let placed = self.open.store.placed();
+                let repeated = placed.iter().any(|p| p.kind() == kind && *p.range == pending.range);
+                drop(placed);
+                let outcome = if repeated {
+                    "already saved"
+                } else {
+                    self.annotate(pending.range, kind, String::new())?;
+                    "saved"
+                };
                 self.clear_selection();
-                self.status = Some(format!("{} saved", label(kind)));
+                self.status = Some(format!("{} {outcome}", label(kind)));
             }
             // Not a toolbar action: a general comment has no selection.
             Kind::General => {}
         }
         Ok(())
+    }
+
+    /// Apply `kind` to the selected block's part under the cursor (a table row or list
+    /// item), else the whole block, with no toolbar in between.
+    fn act_on_block(&mut self, kind: Kind) -> Result<()> {
+        let range = match self.selected_part() {
+            Some((_, range)) => range,
+            None => match self.open.doc.blocks.get(self.selected) {
+                Some(block) => block.range.clone(),
+                None => return Ok(()),
+            },
+        };
+        self.pending = Some(Pending { range, at: (self.selected_rows().start, 0), has_toolbar: false });
+        self.act(kind)
     }
 
     /// `copy`: the waiting selection's source text to the clipboard. It stays selected.
@@ -594,6 +631,24 @@ impl App {
             self.scroll = self.cursor.0;
         } else if self.cursor.0 >= self.scroll + height {
             self.scroll = self.cursor.0 + 1 - height;
+        }
+    }
+
+    /// The footer took rows from a document `old_height` tall: scroll just enough to keep what
+    /// the keys act on in view. Anything already off screen stays there, so a reader who
+    /// scrolled away is not pulled back.
+    fn keep_focus_in_view(&mut self, old_height: u16) {
+        let height = usize::from(self.geometry.doc.height.max(1));
+        let row = match &self.pending {
+            Some(pending) => pending.at.0,
+            None if self.roam || self.selection.is_some_and(|s| s.dragging) => self.cursor.0,
+            None => {
+                let Some(block) = self.open.layout.blocks.get(self.selected) else { return };
+                block.first_row + block.rows.len().saturating_sub(1)
+            }
+        };
+        if row >= self.scroll + height && row < self.scroll + usize::from(old_height) {
+            self.scroll = row + 1 - height;
         }
     }
 

@@ -376,7 +376,8 @@ fn a_question_mark_does_not_open_the_list_from_prompts_pickers_or_menus() {
 fn the_key_help_starts_with_the_pointer_when_it_fits() {
     let (_root, mut app, _) = file_app("pointer-doc");
     assert!(
-        footer(&mut app, 160).ends_with(" ? keys · i move · v select · c comment · E send · tab · q quit"),
+        footer(&mut app, 160)
+            .ends_with(" ? keys · i move · v select · c comment · a/d mark · E send · tab · q quit"),
         "{:?}",
         footer(&mut app, 160)
     );
@@ -404,12 +405,14 @@ fn the_key_help_starts_with_the_pointer_when_it_fits() {
 fn the_key_help_is_todays_when_the_pointer_does_not_fit() {
     let (_root, mut app, _) = reply_app("pointer-narrow");
     app.roam = true;
-    let line = footer(&mut app, 80);
+    // At 70 columns the hints fill one row above the text; the pointer would need another.
+    let screen = draw(&mut app, 70, 24);
+    let line = screen.lines().rev().nth(1).expect("the hints row").trim_end().to_owned();
     assert!(
         line.ends_with("hjkl move · v select · c comment · esc blocks · S send+quit · q quit"),
         "{line:?}"
     );
-    assert!(!line.contains("? keys"), "{line:?}");
+    assert!(!screen.contains("? keys"), "{screen}");
 }
 
 #[test]

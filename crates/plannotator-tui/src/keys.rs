@@ -21,6 +21,7 @@ pub(crate) enum Action {
     Right,
     WordForward,
     WordBack,
+    WordEnd,
     LineStart,
     LineEnd,
     PageDown,
@@ -40,6 +41,8 @@ pub(crate) enum Action {
     OpenInEditor,
     PickMessage,
     QuickOpen,
+    /// Choose which running Pi session Send goes to (`docs/spec-pi-link.md`).
+    PickTarget,
     ReviewMenu,
     ResendAll,
     FinishReview,
@@ -51,6 +54,7 @@ pub(crate) enum Action {
     AttachImage,
     RemoveImage,
     Visual,
+    VisualLine,
     MoveCursor,
     Comment,
     ClearBlock,
@@ -67,20 +71,36 @@ pub(crate) enum Action {
     Search,
     Next,
     Previous,
-    VisualLine,
-    WordEnd,
     Thread,
     Resolve,
     ToggleUnread,
+    // Code review (`plannotator-tui review`).
+    /// Suggest replacement code for the selected new-side lines.
+    Suggest,
+    /// Comment on the whole file under the cursor.
+    FileComment,
+    NextHunk,
+    PreviousHunk,
+    NextFile,
+    PreviousFile,
+    /// Split or unified diff.
+    ToggleLayout,
+    ToggleWrap,
+    /// Show or hide the diff's file list.
+    ToggleFiles,
 }
 
 use Action::{
     Approve, Archive, AttachImage, Back, Bottom, ClearAll, ClearBlock, Comment, Confirm, CopySelection,
     CycleFocus, Delete, Down, Edit, FinishReview, GeneralComment, Help, Interrupt, Left, LineEnd, LineStart,
-    LooksGood, MoveCursor, Next, No, OpenInEditor, PageDown, PageUp, PickMessage, Previous, QuickOpen, Quit,
-    Reload, Remove, RemoveImage, ResendAll, Resolve, ReviewMenu, Right, Search, Send, SendAndClose, Thread,
-    ToggleHidden, ToggleTree, ToggleUnread, Top, UndoFinish, Up, Visual, VisualLine, WordBack, WordEnd,
-    WordForward, Yes,
+    LooksGood, MoveCursor, Next, No, OpenInEditor, PageDown, PageUp, PickMessage, PickTarget, Previous,
+    QuickOpen, Quit, Reload, Remove, RemoveImage, ResendAll, Resolve, ReviewMenu, Right, Search, Send,
+    SendAndClose, Thread, ToggleHidden, ToggleTree, ToggleUnread, Top, UndoFinish, Up, Visual, VisualLine,
+    WordBack, WordEnd, WordForward, Yes,
+};
+use Action::{
+    FileComment, NextFile, NextHunk, PreviousFile, PreviousHunk, Suggest, ToggleFiles, ToggleLayout,
+    ToggleWrap,
 };
 
 /// Browsing, before the focused pane gets the key. `thread` and `resolve` act on the
@@ -107,6 +127,7 @@ pub(crate) const GLOBAL: &[Action] = &[
     PickMessage,
     Thread,
     Resolve,
+    PickTarget,
 ];
 pub(crate) const TREE: &[Action] = &[Down, Up, Confirm, Right, ToggleHidden, Back];
 /// `next` and `previous` step through unread notes here; `left` goes back to the document.
@@ -145,13 +166,15 @@ pub(crate) const DOCUMENT: &[Action] = &[
     Top,
     Bottom,
     Comment,
-    LooksGood,
     Confirm,
     ClearBlock,
     ClearAll,
     AttachImage,
     RemoveImage,
 ];
+/// Marking the selected block, tried only when no `DOCUMENT` action claims the key. They sit
+/// outside `SHARED` so a config that gave `a` or `d` to a document action keeps loading.
+pub(crate) const BLOCK_MARKS: &[Action] = &[LooksGood, Delete];
 /// Cursor motions, in visual mode and while moving the cursor (`move-cursor`).
 pub(crate) const MOTION: &[Action] =
     &[Left, Right, Down, Up, WordForward, WordBack, WordEnd, LineStart, LineEnd];
@@ -169,8 +192,56 @@ pub(crate) const CONFIRM_REMOVE: &[Action] = &[Yes, Confirm, No, Back];
 pub(crate) const CONFIRM_CLEAR: &[Action] = &[Yes, No, Back];
 pub(crate) const MENU: &[Action] =
     &[Down, Up, Confirm, Back, ReviewMenu, Interrupt, ResendAll, FinishReview, UndoFinish, Archive];
-pub(crate) const PICK: &[Action] = &[Down, Up, Confirm, Back, Quit];
+pub(crate) const PICK: &[Action] = &[Down, Up, PageDown, PageUp, Top, Bottom, Confirm, Back, Quit];
+/// The Pi picker: up and down as in the message picker; `pick-target` again closes it.
+pub(crate) const PICK_TARGET: &[Action] = &[Down, Up, Confirm, Back, PickTarget, Interrupt];
 pub(crate) const ARCHIVE: &[Action] = &[Down, Up, Confirm, Back, Archive, Quit, Interrupt];
+
+/// A code review, before the focused pane gets the key.
+pub(crate) const REVIEW_GLOBAL: &[Action] = &[
+    Quit,
+    Interrupt,
+    CycleFocus,
+    Send,
+    SendAndClose,
+    ReviewMenu,
+    ResendAll,
+    FinishReview,
+    UndoFinish,
+    Reload,
+    PickTarget,
+    Help,
+];
+/// The diff. `left` and `right` pick the old and the new side.
+pub(crate) const DIFF: &[Action] = &[
+    Back,
+    Visual,
+    VisualLine,
+    Comment,
+    Suggest,
+    FileComment,
+    Down,
+    Up,
+    PageDown,
+    PageUp,
+    Top,
+    Bottom,
+    NextHunk,
+    PreviousHunk,
+    NextFile,
+    PreviousFile,
+    Left,
+    Right,
+    ToggleLayout,
+    ToggleWrap,
+    ToggleFiles,
+    Confirm,
+];
+/// The code review's notes rail.
+pub(crate) const NOTES: &[Action] = &[Down, Up, Confirm, Edit, Remove, Back];
+pub(crate) const REVIEW_MENU: &[Action] =
+    &[Down, Up, Confirm, Back, ReviewMenu, Interrupt, ResendAll, FinishReview, UndoFinish];
+pub(crate) const HELP: &[Action] = &[Back, Help, Quit, Interrupt];
 
 /// Contexts that read the same keypress: the global keys come first while browsing, and
 /// roaming tries the motions before the document's own keys.
@@ -187,6 +258,10 @@ const SHARED: &[&[&[Action]]] = &[
     &[MENU],
     &[PICK],
     &[ARCHIVE],
+    &[REVIEW_GLOBAL, DIFF],
+    &[REVIEW_GLOBAL, NOTES],
+    &[REVIEW_MENU],
+    &[HELP],
 ];
 
 /// Named keys, spelled as the config file writes them.
@@ -226,10 +301,20 @@ const fn named(code: KeyCode) -> Key {
 }
 
 impl Key {
-    /// A plain binding ignores modifiers, as a shifted letter arrives with Shift set; a Ctrl
-    /// binding needs Ctrl alone.
+    /// A Ctrl binding needs Ctrl alone. A plain binding allows Shift, as a shifted letter
+    /// arrives with Shift set, but not Ctrl; Ctrl with Alt still counts as plain, because
+    /// Windows reports `AltGr` that way and `AltGr` types ordinary characters.
+    /// A terminal that reports Shift+e as `e` with Shift (a kitty `CSI 101;2u`) means `E`.
     fn matches(self, key: &KeyEvent) -> bool {
-        self.code == key.code && (!self.ctrl || key.modifiers == KeyModifiers::CONTROL)
+        let ctrl_or_alt = key.modifiers & (KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let held_ctrl = ctrl_or_alt == KeyModifiers::CONTROL;
+        let code = match key.code {
+            KeyCode::Char(c) if c.is_ascii_lowercase() && key.modifiers.contains(KeyModifiers::SHIFT) => {
+                KeyCode::Char(c.to_ascii_uppercase())
+            }
+            code => code,
+        };
+        self.code == code && if self.ctrl { key.modifiers == KeyModifiers::CONTROL } else { !held_ctrl }
     }
 
     /// How the in-app hints spell the key: `j`, `G`, `enter`, `ctrl+d`.
@@ -294,6 +379,7 @@ const DEFAULTS: &[(Action, &[Key])] = &[
     (Right, &[ch('l'), named(KeyCode::Right)]),
     (WordForward, &[ch('w')]),
     (WordBack, &[ch('b')]),
+    (WordEnd, &[ch('e')]),
     (LineStart, &[ch('0'), named(KeyCode::Home)]),
     (LineEnd, &[ch('$'), named(KeyCode::End)]),
     (PageDown, &[ctrl('d'), named(KeyCode::PageDown)]),
@@ -313,6 +399,7 @@ const DEFAULTS: &[(Action, &[Key])] = &[
     (OpenInEditor, &[ch('o')]),
     (PickMessage, &[ch('p')]),
     (QuickOpen, &[ctrl('p')]),
+    (PickTarget, &[ch('P')]),
     (ReviewMenu, &[ch('m')]),
     (ResendAll, &[ch('R')]),
     (FinishReview, &[ch('F')]),
@@ -324,6 +411,7 @@ const DEFAULTS: &[(Action, &[Key])] = &[
     (AttachImage, &[ch('I')]),
     (RemoveImage, &[ch('D')]),
     (Visual, &[ch('v')]),
+    (VisualLine, &[ch('V')]),
     (MoveCursor, &[ch('i')]),
     (Comment, &[ch('c')]),
     (ClearBlock, &[ch('x')]),
@@ -338,16 +426,38 @@ const DEFAULTS: &[(Action, &[Key])] = &[
     (Search, &[ch('/')]),
     (Next, &[ch('n')]),
     (Previous, &[ch('N')]),
-    (VisualLine, &[ch('V')]),
-    (WordEnd, &[ch('e')]),
     (Thread, &[ctrl('t')]),
     (Resolve, &[ctrl('r')]),
     (ToggleUnread, &[ch('u')]),
+    (Suggest, &[ch('s')]),
+    (FileComment, &[ch('C')]),
+    (NextHunk, &[ch(']')]),
+    (PreviousHunk, &[ch('[')]),
+    (NextFile, &[ch('n')]),
+    (PreviousFile, &[ch('N')]),
+    (ToggleLayout, &[ch('u')]),
+    (ToggleWrap, &[ch('w')]),
+    (ToggleFiles, &[ch('f')]),
 ];
 
-/// Actions added after configs were written: `approve` (live only in a gated review) and
-/// `copy` (on a waiting selection).
-const LATE: &[Action] = &[Approve, CopySelection];
+/// Actions added after configs were written: `approve` (live only in a gated review), `copy`
+/// (on a waiting selection), `word-end`, `visual-line`, and the code review's own.
+const LATE: &[Action] = &[
+    Approve,
+    CopySelection,
+    WordEnd,
+    VisualLine,
+    Suggest,
+    FileComment,
+    NextHunk,
+    PreviousHunk,
+    NextFile,
+    PreviousFile,
+    ToggleLayout,
+    ToggleWrap,
+    ToggleFiles,
+    Help,
+];
 
 /// The keys bound to each action. A `[keys]` entry replaces that action's keys and leaves the
 /// others at their defaults; an empty list unbinds the action.
@@ -382,16 +492,9 @@ impl<'de> Deserialize<'de> for Keymap {
 }
 
 impl Keymap {
-    /// The first action in `context` bound to `key`. A plain binding also matches the key
-    /// with Ctrl held, so an exact Ctrl binding is tried first: `page-up = ["ctrl+k"]` must
-    /// not lose `ctrl+k` to `up`'s plain `k` just because `up` comes first.
+    /// The first action in `context` bound to `key`.
     pub(crate) fn action(&self, key: &KeyEvent, context: &[Action]) -> Option<Action> {
-        let exact_ctrl = |action| self.keys(action).iter().any(|k| k.ctrl && k.matches(key));
-        context
-            .iter()
-            .copied()
-            .find(|&action| exact_ctrl(action))
-            .or_else(|| context.iter().copied().find(|&action| self.is(action, key)))
+        context.iter().copied().find(|&action| self.is(action, key))
     }
 
     pub(crate) fn is(&self, action: Action, key: &KeyEvent) -> bool {
@@ -454,6 +557,7 @@ impl Action {
             Self::Right => "right",
             Self::WordForward => "word-forward",
             Self::WordBack => "word-back",
+            Self::WordEnd => "word-end",
             Self::LineStart => "line-start",
             Self::LineEnd => "line-end",
             Self::PageDown => "page-down",
@@ -473,6 +577,7 @@ impl Action {
             Self::OpenInEditor => "open-in-editor",
             Self::PickMessage => "pick-message",
             Self::QuickOpen => "quick-open",
+            Self::PickTarget => "pick-target",
             Self::ReviewMenu => "review-menu",
             Self::ResendAll => "resend-all",
             Self::FinishReview => "finish-review",
@@ -484,6 +589,7 @@ impl Action {
             Self::AttachImage => "attach-image",
             Self::RemoveImage => "remove-image",
             Self::Visual => "visual",
+            Self::VisualLine => "visual-line",
             Self::MoveCursor => "move-cursor",
             Self::Comment => "comment",
             Self::ClearBlock => "clear-block",
@@ -498,11 +604,18 @@ impl Action {
             Self::Search => "search",
             Self::Next => "next",
             Self::Previous => "previous",
-            Self::VisualLine => "visual-line",
-            Self::WordEnd => "word-end",
             Self::Thread => "thread",
             Self::Resolve => "resolve",
             Self::ToggleUnread => "toggle-unread",
+            Self::Suggest => "suggest",
+            Self::FileComment => "file-comment",
+            Self::NextHunk => "next-hunk",
+            Self::PreviousHunk => "previous-hunk",
+            Self::NextFile => "next-file",
+            Self::PreviousFile => "previous-file",
+            Self::ToggleLayout => "toggle-layout",
+            Self::ToggleWrap => "toggle-wrap",
+            Self::ToggleFiles => "toggle-files",
         }
     }
 }

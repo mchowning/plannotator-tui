@@ -8,29 +8,37 @@ pub(super) struct Selection {
     anchor: (usize, usize),
     head: (usize, usize),
     pub(super) dragging: bool,
-    /// `V`: whole rows, whatever the anchor's and head's columns.
-    pub(super) linewise: bool,
+    /// Covers whole rows, whichever columns the anchor and head are on.
+    pub(super) whole_rows: bool,
 }
 
 impl Selection {
     pub(super) fn start(at: (usize, usize)) -> Self {
-        Self { anchor: at, head: at, dragging: true, linewise: false }
+        Self { anchor: at, head: at, dragging: true, whole_rows: false }
+    }
+
+    pub(super) fn start_rows(at: (usize, usize)) -> Self {
+        Self { anchor: at, head: at, dragging: true, whole_rows: true }
     }
 
     pub(super) fn finished(anchor: (usize, usize), head: (usize, usize)) -> Self {
-        Self { anchor, head, dragging: false, linewise: false }
+        Self { anchor, head, dragging: false, whole_rows: false }
     }
 
     pub(super) fn set_head(&mut self, head: (usize, usize)) {
         self.head = head;
     }
 
+    /// Start and end in reading order. A whole-row selection reads from column 0 of its first
+    /// row; only `columns_on` knows how wide its last row is.
     pub(super) fn ordered(&self) -> ((usize, usize), (usize, usize)) {
-        if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
+        let (a, b) =
+            if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) };
+        if self.whole_rows { ((a.0, 0), b) } else { (a, b) }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        !self.linewise && self.anchor == self.head
+        !self.whole_rows && self.anchor == self.head
     }
 
     /// Columns of `row` covered by the selection, if any.
@@ -39,8 +47,11 @@ impl Selection {
         if row < a.0 || row > b.0 {
             return None;
         }
-        let start = if row == a.0 && !self.linewise { a.1 } else { 0 };
-        let end = if row == b.0 && !self.linewise { b.1 + 1 } else { row_width };
+        if self.whole_rows {
+            return (row_width > 0).then_some(0..row_width);
+        }
+        let start = if row == a.0 { a.1 } else { 0 };
+        let end = if row == b.0 { b.1 + 1 } else { row_width };
         (start < end).then_some(start..end)
     }
 }
@@ -61,7 +72,7 @@ mod tests {
     #[test]
     fn linewise_covers_whole_rows_whatever_the_columns() {
         let mut sel = Selection::start((3, 5));
-        sel.linewise = true;
+        sel.whole_rows = true;
         assert!(!sel.is_empty(), "one row is already a selection");
         sel.set_head((4, 1));
         assert_eq!(sel.columns_on(3, 80), Some(0..80));

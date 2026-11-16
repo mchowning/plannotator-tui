@@ -12,10 +12,10 @@ use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-use super::compose::{Compose, ComposeAction};
 use super::rail::turn_status;
 use super::threads::NOT_ATTACHED;
 use super::{App, Focus, Mode};
+use crate::ui::compose::{Compose, ComposeAction};
 use crate::wrap::wrap_line;
 
 /// The panel's share of the screen width, in percent.
@@ -65,7 +65,11 @@ impl App {
             KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.send_panel_note(&id, &thread)?;
             }
-            _ => match self.compose.handle_key(key) {
+            // The input box is the panel's width less its border and the box's own.
+            _ => match self
+                .compose
+                .handle_key(key, self.geometry.panel.map_or(40, |p| usize::from(p.width.saturating_sub(4))))
+            {
                 ComposeAction::Cancel => self.close_thread(),
                 ComposeAction::SaveThread => self.retry_thread(&id)?,
                 ComposeAction::Save => self.send_panel_reply(&id, &thread)?,

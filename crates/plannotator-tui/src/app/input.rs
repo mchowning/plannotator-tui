@@ -2,9 +2,12 @@
 
 use anyhow::Result;
 use plannotator_tui_schema::Kind;
-use ratatui::crossterm::event::{Event, KeyEvent, KeyEventKind, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    Event, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::text::Line;
+use unicode_width::UnicodeWidthChar;
 
-use super::compose::ComposeAction;
 use super::menu::ReviewAction;
 use super::search::Seek;
 use super::selection::Selection;
@@ -13,6 +16,13 @@ use super::{App, Focus, GUTTER, Mode, Pending, TOOLBAR};
 use crate::delivery::Delivery as _;
 use crate::gate::Gate;
 use crate::keys::{self, Action};
+use crate::ui::compose::ComposeAction;
+
+/// A row's characters indexed by screen column, as the cursor is: a wide one fills two.
+fn chars_by_column(line: &Line<'_>) -> Vec<char> {
+    let text = line.to_string();
+    text.chars().flat_map(|c| std::iter::repeat_n(c, c.width().unwrap_or(0))).collect()
+}
 
 impl App {
     pub(crate) fn handle_event(&mut self, event: &Event) -> Result<()> {
@@ -32,6 +42,10 @@ impl App {
                     Ok(())
                 }
                 Mode::ReviewMenu => self.menu_key(*key),
+                Mode::PickTarget => {
+                    self.pick_target_key(*key);
+                    Ok(())
+                }
                 Mode::Compose | Mode::Edit(_) | Mode::General { .. } => self.text_key(*key),
                 Mode::AttachImage(_) => self.image_prompt_key(*key),
                 Mode::Thread(_) => self.thread_panel_key(*key),
@@ -96,7 +110,7 @@ impl App {
             Some(Action::QuickOpen) if self.tree.is_none() => {
                 let others: Vec<Action> =
                     keys::GLOBAL.iter().copied().filter(|&action| action != Action::QuickOpen).collect();
-                self.keys.action(&key, &others)
+                self.keys.action(&KeyEvent::new(key.code, KeyModifiers::NONE), &others)
             }
             action => action,
         };
@@ -127,6 +141,10 @@ impl App {
                     return Ok(());
                 }
                 return self.send_and_quit();
+            }
+            Some(Action::PickTarget) => {
+                self.open_pi_picker();
+                return Ok(());
             }
             Some(Action::ReviewMenu) if self.is_file_review() => {
                 self.open_review_menu();
@@ -301,15 +319,13 @@ impl App {
             return Ok(());
         }
         if self.pending.is_some()
-            && let Some(action) = self.keys.action(&key, keys::TOOLBAR)
-            && let Some(&(_, _, _, kind)) = TOOLBAR.iter().find(|item| item.2 == action)
+            && let Some(kind) = self.toolbar_kind(&key)
         {
             return self.act(kind);
         }
         // Visual mode: the selection follows the cursor.
         if self.selection.is_some_and(|s| s.dragging) {
-            self.visual_key(key);
-            return Ok(());
+            return self.visual_key(key);
         }
         // Roaming (`move-cursor`): the cursor moves with nothing selected yet, so `visual`
         // can start anywhere. Other keys fall through to their block-mode meaning.
@@ -323,7 +339,9 @@ impl App {
                 return Ok(());
             }
         }
-        match self.keys.action(&key, keys::DOCUMENT) {
+        let action =
+            self.keys.action(&key, keys::DOCUMENT).or_else(|| self.keys.action(&key, keys::BLOCK_MARKS));
+        match action {
             Some(Action::Back) => {
                 if self.pending.is_some() || self.selection.is_some() {
                     self.clear_selection();
@@ -331,28 +349,8 @@ impl App {
                     self.request_quit();
                 }
             }
-            Some(Action::Visual) => {
-                self.clear_selection();
-                self.selection = Some(Selection::start(self.cursor));
-                self.status = Some(format!(
-                    "visual: move to extend, {} to select, {} to cancel",
-                    self.keys.hint(Action::Confirm),
-                    self.keys.hint(Action::Back)
-                ));
-            }
-            Some(Action::VisualLine) => {
-                self.clear_selection();
-                let mut selection = Selection::start(self.cursor);
-                selection.linewise = true;
-                self.selection = Some(selection);
-                self.status = Some(format!(
-                    "visual line: {}/{} to extend, {} to select, {} to cancel",
-                    self.keys.hint(Action::Down),
-                    self.keys.hint(Action::Up),
-                    self.keys.hint(Action::Confirm),
-                    self.keys.hint(Action::Back)
-                ));
-            }
+            Some(Action::Visual) => self.start_visual(Selection::start(self.cursor)),
+            Some(Action::VisualLine) => self.start_visual(Selection::start_rows(self.cursor)),
             Some(Action::MoveCursor) => self.start_roaming(),
             Some(Action::Search) => self.start_search(),
             Some(Action::Next) if self.has_search() => self.jump_to_match(Seek::Next),
@@ -367,18 +365,11 @@ impl App {
             Some(Action::Bottom) => {
                 self.select_block(self.open.doc.blocks.len().saturating_sub(1));
             }
-            Some(action @ (Action::Comment | Action::Confirm | Action::LooksGood)) => {
-                let kind = if action == Action::LooksGood { Kind::LooksGood } else { Kind::Comment };
-                // No selection: annotate the selected table row, else the whole block.
-                let range = match self.selected_part() {
-                    Some((_, range)) => Some(range),
-                    None => self.open.doc.blocks.get(self.selected).map(|b| b.range.clone()),
-                };
-                if let Some(range) = range {
-                    self.pending = Some(Pending { range, at: (self.selected_rows().start, 0) });
-                    self.act(kind)?;
-                }
-            }
+            // No selection: these act on the selected table row or list item, else the
+            // whole block.
+            Some(Action::Comment | Action::Confirm) => self.act_on_block(Kind::Comment)?,
+            Some(Action::LooksGood) => self.act_on_block(Kind::LooksGood)?,
+            Some(Action::Delete) => self.act_on_block(Kind::Delete)?,
             Some(Action::ClearBlock) => self.ask_remove_in_block(),
             Some(Action::ClearAll) => self.request_clear_all(),
             Some(Action::AttachImage) => self.begin_attach_image(),
@@ -388,26 +379,61 @@ impl App {
         Ok(())
     }
 
-    /// Keys while a keyboard selection is being extended.
-    fn visual_key(&mut self, key: KeyEvent) {
+    fn start_visual(&mut self, selection: Selection) {
+        self.clear_selection();
+        self.selection = Some(selection);
+        let copy = (!self.ui.copy_on_select).then(|| self.keys.hint(Action::CopySelection));
+        let marks = TOOLBAR
+            .map(|item| self.keys.hint(item.2))
+            .into_iter()
+            .chain(copy)
+            .filter(|hint| !hint.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        self.status = Some(format!(
+            "visual: move to extend, {marks} to act, {} to select, {} to cancel",
+            self.keys.hint(Action::Confirm),
+            self.keys.hint(Action::Back)
+        ));
+    }
+
+    /// Keys while a keyboard selection is being extended. A motion wins over a toolbar key, so
+    /// a config that gave `a` to a motion keeps it.
+    fn visual_key(&mut self, key: KeyEvent) -> Result<()> {
         match self.keys.action(&key, keys::VISUAL) {
             Some(Action::Back) => self.clear_selection(),
             // The key that started this shape finishes it; the other key switches shape.
             Some(action @ (Action::Visual | Action::VisualLine)) => {
-                let linewise = action == Action::VisualLine;
+                let whole_rows = action == Action::VisualLine;
                 match self.selection.as_mut() {
-                    Some(sel) if sel.linewise != linewise => sel.linewise = linewise,
+                    Some(sel) if sel.whole_rows != whole_rows => sel.whole_rows = whole_rows,
                     _ => self.finish_selection(),
                 }
             }
             Some(Action::Confirm) => self.finish_selection(),
+            _ if self.motion_key(key) => {
+                // Only a motion moves the head: during a mouse drag the cursor is not on it.
+                if let Some(sel) = self.selection.as_mut() {
+                    sel.set_head(self.cursor);
+                }
+            }
             _ => {
-                self.motion_key(key);
+                if self.keys.action(&key, keys::TOOLBAR) == Some(Action::CopySelection) {
+                    self.finish_selection();
+                    self.copy_pending();
+                } else if let Some(kind) = self.toolbar_kind(&key) {
+                    self.finish_selection();
+                    return self.act(kind);
+                }
             }
         }
-        if let Some(sel) = self.selection.as_mut() {
-            sel.set_head(self.cursor);
-        }
+        Ok(())
+    }
+
+    /// The annotation kind `key` makes from the toolbar.
+    fn toolbar_kind(&self, key: &KeyEvent) -> Option<Kind> {
+        let action = self.keys.action(key, keys::TOOLBAR)?;
+        TOOLBAR.iter().find(|item| item.2 == action).map(|item| item.3)
     }
 
     /// Enter roaming: the visual-mode motions move the cursor with nothing selected.
@@ -480,14 +506,27 @@ impl App {
         self.ensure_cursor_visible();
     }
 
+    /// Jump to the next word's last character on the current row; past the row's last word,
+    /// stay put.
+    fn move_word_end(&mut self) {
+        let Some(row) = self.open.layout.row(self.cursor.0) else { return };
+        let chars = chars_by_column(&row.line);
+        let is_end = |i: usize| {
+            chars.get(i).is_some_and(|c| !c.is_whitespace())
+                && chars.get(i + 1).is_none_or(|c| c.is_whitespace())
+        };
+        if let Some(end) = (self.cursor.1 + 1..chars.len()).find(|&i| is_end(i)) {
+            self.cursor.1 = end;
+        }
+    }
+
     /// Jump to the next (+1) or previous (-1) word start on the current row.
     fn move_word(&mut self, direction: i64) {
         let Some(row) = self.open.layout.row(self.cursor.0) else { return };
-        let text = row.line.to_string();
-        let chars: Vec<char> = text.chars().collect();
+        let chars = chars_by_column(&row.line);
         let is_boundary = |i: usize| {
             let here = chars.get(i).is_some_and(|c| !c.is_whitespace());
-            let before = i == 0 || chars.get(i - 1).is_some_and(char::is_ascii_whitespace);
+            let before = i == 0 || chars.get(i - 1).is_some_and(|c| c.is_whitespace());
             here && before
         };
         let col = self.cursor.1;
@@ -499,25 +538,20 @@ impl App {
         self.cursor.1 = next;
     }
 
-    /// Jump to the next word end on the current row, as vim's `e` does.
-    fn move_word_end(&mut self) {
-        let Some(row) = self.open.layout.row(self.cursor.0) else { return };
-        let chars: Vec<char> = row.line.to_string().chars().collect();
-        let is_end = |i: usize| {
-            let here = chars.get(i).is_some_and(|c| !c.is_whitespace());
-            let after = chars.get(i + 1).is_none_or(|c| c.is_whitespace());
-            here && after
-        };
-        let last = chars.len().saturating_sub(1);
-        self.cursor.1 = (self.cursor.1 + 1..chars.len()).find(|&i| is_end(i)).unwrap_or(last);
+    /// Leave the comment box without saving.
+    fn cancel_compose(&mut self) {
+        self.mode = Mode::Browse;
+        if self.pending.as_ref().is_some_and(|pending| !pending.has_toolbar) {
+            self.pending = None;
+        }
     }
 
     fn text_key(&mut self, key: KeyEvent) -> Result<()> {
-        match self.compose.handle_key(key) {
-            ComposeAction::Cancel => {
-                let back_to_question = self.mode == Mode::General { then_send: true };
-                self.mode = if back_to_question { Mode::ConfirmQuit } else { Mode::Browse };
+        match self.compose.key(&self.keys, key, self.compose_wrap()) {
+            ComposeAction::Cancel if self.mode == (Mode::General { then_send: true }) => {
+                self.mode = Mode::ConfirmQuit;
             }
+            ComposeAction::Cancel => self.cancel_compose(),
             ComposeAction::SaveThread => match &self.mode {
                 Mode::Compose => self.save_compose_as_thread()?,
                 Mode::Edit(id) => self.save_edit_as_thread(&id.clone())?,
@@ -548,7 +582,8 @@ impl App {
                     | Mode::ReviewMenu
                     | Mode::Thread(_)
                     | Mode::Keys
-                    | Mode::Search => {
+                    | Mode::Search
+                    | Mode::PickTarget => {
                         if !body.is_empty()
                             && let Some(pending) = self.pending.take()
                         {
@@ -620,7 +655,7 @@ impl App {
                     self.selection = None;
                     self.cursor = pos;
                     self.status = None;
-                    self.pending = Some(Pending { range, at: pos });
+                    self.pending = Some(Pending { range, at: pos, has_toolbar: true });
                     return Ok(());
                 }
                 if let Some(block) = self.open.layout.block_at_row(pos.0) {
@@ -719,6 +754,7 @@ impl App {
         sel.dragging = false;
         if sel.is_empty() {
             self.selection = None;
+            self.status = None;
             return;
         }
         let sel = *sel;
@@ -734,6 +770,7 @@ impl App {
         }
         let Some((lo, hi)) = bounds else {
             self.selection = None;
+            self.status = None;
             return;
         };
         let source = &self.open.doc.source;
@@ -749,6 +786,6 @@ impl App {
             self.selected = block;
         }
         self.status = None;
-        self.pending = Some(Pending { range, at: a });
+        self.pending = Some(Pending { range, at: a, has_toolbar: true });
     }
 }

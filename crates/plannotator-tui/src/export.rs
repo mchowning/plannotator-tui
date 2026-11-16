@@ -55,6 +55,9 @@ pub(crate) fn feedback_with_detached(
             None => String::new(),
         };
         let _ = writeln!(out, "## Annotation {}{line_label}", i + 1);
+        if let Some(name) = &entry.annotation.author_name {
+            let _ = writeln!(out, "From: {name}");
+        }
         if is_thread(entry.annotation) {
             write_thread(&mut out, &single_line(quoted), entry.annotation);
             continue;

@@ -40,6 +40,6 @@ mod tests {
 
     #[test]
     fn an_empty_query_finds_nothing() {
-        assert_eq!(find("text", ""), vec![]);
+        assert_eq!(find("text", ""), Vec::<Range<usize>>::new());
     }
 }

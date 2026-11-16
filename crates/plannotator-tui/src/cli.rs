@@ -19,11 +19,14 @@ use ratatui::crossterm::execute;
 
 use crate::app::App;
 use crate::config::Config;
+use crate::delivery::command::DeliverCommand;
 use crate::delivery::{Caller, Clipboard, Delivery, Discard, HerdrAgent};
 use crate::doc::Document;
 use crate::gate::{self, Decision, GateError, ReviewArgs};
+use crate::hc::agent::HcAgent;
 use crate::herdr::context::HerdrEnv;
 use crate::layout::DocLayout;
+use crate::rex::agent::RexAgent;
 
 pub(crate) const USAGE: &str = "usage:
   plannotator-tui <file.md | folder> [--gate] [--json] [--require-approval] [--result-file <path>]
@@ -33,13 +36,33 @@ pub(crate) const USAGE: &str = "usage:
   plannotator-tui --annotate <file.md> <quote> <text> [comment|looks_good|delete] [--occurrence N]
   plannotator-tui --annotate-block <file.md> <block> <text>
   plannotator-tui --snapshot <file.md> [cols rows scroll] [select-quote] [menu]
+  plannotator-tui review [--staged | --base REF | --commit SHA] [DIR]
   plannotator-tui config [--json]
   plannotator-tui --version
   plannotator-tui herdr open [file.md | folder] [--placement overlay|split|popup] [--deliver-to <pane>]
                              [--gate] [--result-file <path>]
   plannotator-tui herdr last [--placement P] [--deliver-to <pane>] [--newest]
   plannotator-tui herdr terminal [--lines N] [--placement P] [--deliver-to <pane>] [--print]
+  plannotator-tui herdr review [--staged | --base REF | --commit SHA] [--placement P] [--deliver-to <pane>]
   plannotator-tui herdr pane
+  plannotator-tui rex open [file.md | folder] [--block <id>] [--session <id>] [--paste]
+                           [--placement split|popup] [--gate] [--result-file <path>]
+  plannotator-tui rex last [--block <id>] [--session <id>] [--newest] [--paste] [--placement P]
+  plannotator-tui rex terminal [--block <id>] [--session <id>] [--lines N] [--paste] [--placement P] [--print]
+  plannotator-tui rex find [--block <id>] [--session <id>] [--lines N] [--paste] [--placement P]
+  plannotator-tui rex review [--staged | --base REF | --commit SHA] [--block <id>] [--session <id>] [--paste]
+                             [--placement P]
+  plannotator-tui rex install [--dry-run | --print]
+  plannotator-tui rex pane (open <path> [--gate [--result-file <path>]] | last <last args>
+                            | terminal --block <id> [--lines N] | review <scope> <repo>)
+  plannotator-tui pi list [--json]
+  plannotator-tui pi send --session <id or name> < feedback.md
+  plannotator-tui pi install [--dry-run | --print]
+  plannotator-tui hc open [file.md | folder] [--terminal <t>] [--placement overlay|split|popup]
+                          [--gate] [--result-file <path>]
+  plannotator-tui hc last [--terminal <t>] [--placement P] [--newest] [--session <transcript>]
+  plannotator-tui hc review [--staged | --base REF | --commit SHA] [--terminal <t>] [--placement P]
+  plannotator-tui hc pane (open <path> [--gate [--result-file <path>]] | last <last args> | review <scope> <repo>)
   plannotator-tui last [--host claude|codex|pi|omp|copilot|droid|hermes|opencode|cmd|agy] [--pid N] [--session <transcript>]
                        [--session-id <id>] [--stdin] [--print] [--pick N] [--newest]
   plannotator-tui thread list <file.md>
@@ -60,21 +83,42 @@ fn open_file(path: &PathBuf) -> Result<DocumentSource> {
 }
 
 /// A file opens on its own; a folder opens in folder mode on its first markdown file.
-/// Interactive runs send to the Herdr agent pane named by the environment, else the
-/// clipboard; headless runs send nowhere.
+/// Interactive runs send to the Rex block, hc terminal or Herdr agent pane named by the
+/// environment, else to the delivery command, else the clipboard; headless runs send nowhere.
 pub(crate) fn delivery(interactive: bool) -> Box<dyn Delivery> {
+    review_delivery(interactive, None)
+}
+
+/// [`delivery`] for a review of `path`, which a delivery command is told about. A launcher
+/// names one agent for one review, so its target comes before a command set for every review.
+fn review_delivery(interactive: bool, path: Option<&Path>) -> Box<dyn Delivery> {
     if !interactive {
         return Box::new(Discard);
     }
-    herdr_agent().unwrap_or_else(|| Box::new(Clipboard))
+    agent_pane().or_else(|| deliver_command(path)).unwrap_or_else(|| Box::new(Clipboard))
+}
+
+/// `PLANNOTATOR_TUI_DELIVER_CMD`, else `[deliver] command`. A config that does not parse
+/// is reported by `plannotator-tui config`, as for the theme.
+fn deliver_command(path: Option<&Path>) -> Option<Box<dyn Delivery>> {
+    let configured = Config::load().unwrap_or_default().deliver.command;
+    let command = DeliverCommand::from_lookup(|k| std::env::var(k).ok(), configured.as_deref(), path)?;
+    Some(Box::new(command))
 }
 
 /// A gated review sends to the same agent pane; without one its decision goes to the caller.
 fn gate_delivery() -> Box<dyn Delivery> {
-    herdr_agent().unwrap_or_else(|| Box::new(Caller))
+    agent_pane().unwrap_or_else(|| Box::new(Caller))
 }
 
-fn herdr_agent() -> Option<Box<dyn Delivery>> {
+/// The Rex block, hc terminal or Herdr agent pane the environment names, if any.
+fn agent_pane() -> Option<Box<dyn Delivery>> {
+    if let Some(agent) = RexAgent::from_lookup(|k| std::env::var(k).ok()) {
+        return Some(Box::new(agent));
+    }
+    if let Some(agent) = HcAgent::from_lookup(|k| std::env::var(k).ok()) {
+        return Some(Box::new(agent));
+    }
     let env = HerdrEnv::from_env();
     match env.delivery_target() {
         Some(target) if env.in_herdr => {
@@ -86,7 +130,7 @@ fn herdr_agent() -> Option<Box<dyn Delivery>> {
 }
 
 fn open_app(path: &PathBuf, width: usize, interactive: bool) -> Result<App> {
-    let mut app = open_review(path, width, delivery(interactive))?;
+    let mut app = open_review(path, width, review_delivery(interactive, Some(path)))?;
     // Set by the pi launch command: this review can hold threads that session answers.
     if interactive
         && let Ok(session) = std::env::var("PLANNOTATOR_TUI_AGENT_SESSION")
@@ -149,7 +193,10 @@ fn wants_decision(args: &[String]) -> bool {
     let decision_flag = |arg: &String| gate::FLAGS.contains(&arg.as_str());
     match args.first() {
         Some(first) if decision_flag(first) => true,
-        Some(first) if first.starts_with('-') || matches!(first.as_str(), "config" | "herdr" | "last") => {
+        Some(first)
+            if first.starts_with('-')
+                || matches!(first.as_str(), "config" | "herdr" | "rex" | "hc" | "pi" | "last" | "review") =>
+        {
             false
         }
         Some(_) => args.iter().skip(1).any(decision_flag),
@@ -203,14 +250,32 @@ fn tool(args: &[String]) -> Result<()> {
         }
         Some("config") => show_config(args.get(1).is_some_and(|a| a == "--json")),
         Some("herdr") => herdr_command(args.get(1..).unwrap_or_default()),
+        Some("rex") => crate::rex::cli::run(args.get(1..).unwrap_or_default()),
+        Some("hc") => crate::hc::cli::run(args.get(1..).unwrap_or_default()),
+        Some("pi") => crate::pi::cli::run(args.get(1..).unwrap_or_default()),
         Some("last") => last_command(args.get(1..).unwrap_or_default()),
         Some("thread") => {
             print!("{}", crate::thread_cli::run(args.get(1..).unwrap_or_default())?);
             Ok(())
         }
+        Some("review") => code_review(args.get(1..).unwrap_or_default()),
         Some(flag) if flag.starts_with("--") => anyhow::bail!("unknown flag {flag}\n{USAGE}"),
         Some(_) => interactive(&path(0)?),
         None => anyhow::bail!(USAGE),
+    }
+}
+
+/// `plannotator-tui review [--staged | --base REF | --commit SHA] [DIR]`: a git diff, with notes
+/// for the agent (`src/review/`).
+fn code_review(args: &[String]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        crate::review::cli::run(args)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        anyhow::bail!("code review is not available on Windows yet")
     }
 }
 
@@ -222,6 +287,11 @@ fn show_config(json: bool) -> Result<()> {
     let mut config = Config::load_from(&path)?;
     // `PLANNOTATOR_TUI_THEME` overrides the file, so the file's value is not the effective one.
     config.ui.theme = crate::theme::effective_setting(|key| std::env::var(key).ok(), config.ui.theme)?;
+    // So does `PLANNOTATOR_TUI_DELIVER_CMD`.
+    let env = |k: &str| std::env::var(k).ok();
+    if let Some(command) = DeliverCommand::from_lookup(env, config.deliver.command.as_deref(), None) {
+        config.deliver.command = Some(command.line().to_owned());
+    }
     if json {
         println!("{}", config.to_json()?);
         return Ok(());
@@ -294,6 +364,9 @@ fn herdr_launch(args: &[String]) -> Result<()> {
     if sub == Some("terminal") {
         return herdr_terminal(args.get(1..).unwrap_or_default());
     }
+    if sub == Some("review") {
+        return herdr_review(args.get(1..).unwrap_or_default());
+    }
     if !matches!(sub, Some("open" | "last")) {
         anyhow::bail!(USAGE);
     }
@@ -356,18 +429,12 @@ fn herdr_terminal(args: &[String]) -> Result<()> {
     use crate::herdr::launch::{OpenArgs, TerminalRead, plan_terminal, run};
     use crate::herdr::terminal;
     let mut open = OpenArgs::default();
-    let mut lines = terminal::DEFAULT_LINES;
+    let mut lines = crate::terminal::DEFAULT_LINES;
     let mut print = false;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
-            "--lines" => {
-                lines = rest
-                    .next()
-                    .and_then(|n| n.parse::<u32>().ok())
-                    .filter(|n| *n >= 1)
-                    .context("--lines takes a number from 1")?;
-            }
+            "--lines" => lines = lines_value(rest.next())?,
             "--placement" => {
                 let value = rest.next().context("--placement needs a value")?;
                 open.placement = Some(value.parse()?);
@@ -383,13 +450,39 @@ fn herdr_terminal(args: &[String]) -> Result<()> {
     let pane = env.reviewed_pane().context("no focused pane to read")?;
     let text = terminal::read(&env, &pane, lines)?;
     if print {
-        print!("{}", terminal::document(&text));
+        print!("{}", crate::terminal::document(&text));
         return Ok(());
     }
     let config = Config::load()?;
     let cwd = std::env::current_dir().context("current directory")?;
     let launch = plan_terminal(&env, &config, open, &cwd, TerminalRead { pane, lines })?;
     run(&env, &launch)
+}
+
+/// `plannotator-tui herdr review …`: a code review of the focused pane's repository.
+fn herdr_review(args: &[String]) -> Result<()> {
+    #[cfg(unix)]
+    {
+        crate::review::herdr::launch(args)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = args;
+        anyhow::bail!("code review is not available on Windows yet")
+    }
+}
+
+/// The pane side of a code-review launcher (`herdr review`, `rex review`, `hc review`).
+pub(crate) fn review_pane(scope: &str, repo: Option<&Path>) -> Result<()> {
+    #[cfg(unix)]
+    {
+        crate::review::scope::pane(scope, repo)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (scope, repo);
+        anyhow::bail!("code review is not available on Windows yet")
+    }
 }
 
 /// The pane entrypoint: Herdr runs this in the opened pane; the environment says what to show.
@@ -403,31 +496,52 @@ fn herdr_pane() -> Result<()> {
             pid: env.message_pid,
             session: env.session.clone(),
             session_id: env.session_id.clone(),
-            pick: 25,
+            pick: picker_count(),
             newest: env.newest,
             ..crate::last::LastOptions::default()
         })
+    } else if let Some(scope) = &env.review {
+        review_pane(scope, env.repo.as_deref())
     } else {
         let path = env.file.clone().unwrap_or(std::env::current_dir().context("current directory")?);
         if env.gate { gated_pane(&path, env.result_file.as_deref()) } else { interactive(&path) }
     };
     // The pane closes when we exit; an error that flashes by is an error nobody can read.
     if let Err(err) = &result {
-        #[allow(clippy::print_stderr, reason = "the pane is the only place this can be read")]
-        {
-            eprintln!("plannotator-tui: {err:#}\n\npress enter to close");
-        }
-        let mut line = String::new();
-        let _ = std::io::stdin().read_line(&mut line);
+        wait_on_error(err);
     }
     result
 }
 
+/// `--lines`: a count from 1.
+pub(crate) fn lines_value(value: Option<&String>) -> Result<u32> {
+    value.and_then(|n| n.parse::<u32>().ok()).filter(|n| *n >= 1).context("--lines takes a number from 1")
+}
+
+/// Show `err` in a pane that is about to close, until Enter.
+pub(crate) fn wait_on_error(err: &anyhow::Error) {
+    #[allow(clippy::print_stderr, reason = "the pane is the only place this can be read")]
+    {
+        eprintln!("plannotator-tui: {err:#}\n\npress enter to close");
+    }
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+}
+
+/// `[last] pick`. A config that fails to parse gives the default rather than failing the lookup.
+fn picker_count() -> usize {
+    Config::load().unwrap_or_default().last.pick
+}
+
 /// `plannotator-tui last [--host H] [--pid N] [--session PATH] [--stdin] [--print] [--pick N]
 /// [--newest]`.
-fn last_command(args: &[String]) -> Result<()> {
-    use crate::last::LastOptions;
-    let mut options = LastOptions { pick: 25, ..LastOptions::default() };
+pub(crate) fn last_command(args: &[String]) -> Result<()> {
+    crate::last::run(&last_options(args, picker_count())?)
+}
+
+/// `last`'s arguments, offering `pick` messages unless `--pick` says otherwise.
+fn last_options(args: &[String], pick: usize) -> Result<crate::last::LastOptions> {
+    let mut options = crate::last::LastOptions { pick, ..crate::last::LastOptions::default() };
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         match arg.as_str() {
@@ -446,12 +560,12 @@ fn last_command(args: &[String]) -> Result<()> {
             other => anyhow::bail!("unknown argument {other}\n{USAGE}"),
         }
     }
-    crate::last::run(&options)
+    Ok(options)
 }
 
-/// A gated review in a Herdr pane: the agent hears the decision through delivery, and the
-/// result file, when asked for, records it. The pane has no caller reading its stdout.
-fn gated_pane(path: &PathBuf, result_file: Option<&Path>) -> Result<()> {
+/// A gated review in a Herdr, Rex or hc pane: the agent hears the decision through delivery,
+/// and the result file, when asked for, records it. The pane has no caller reading its stdout.
+pub(crate) fn gated_pane(path: &PathBuf, result_file: Option<&Path>) -> Result<()> {
     if let Some(file) = result_file {
         gate::check_result_file(file)?;
     }
@@ -467,7 +581,7 @@ fn gated_pane(path: &PathBuf, result_file: Option<&Path>) -> Result<()> {
     }
 }
 
-fn interactive(path: &PathBuf) -> Result<()> {
+pub(crate) fn interactive(path: &PathBuf) -> Result<()> {
     run_ui(|width| open_app(path, width, true))
 }
 
@@ -478,6 +592,30 @@ pub(crate) fn run_ui(build: impl FnOnce(usize) -> Result<App>) -> Result<()> {
 
 /// `run_ui`, returning how a gated review ended; `None` for an ordinary one.
 fn run_review(build: impl FnOnce(usize) -> Result<App>) -> Result<Option<Decision>> {
+    with_terminal(|terminal, session| {
+        let width = doc_width(terminal.size().map_or(120, |s| s.width));
+        let mut app = build(width)?;
+        app.shift_enter = session.shift_enter;
+        app.keys = session.config.keys;
+        app.ui = session.config.ui;
+        app.editor = crate::editor::from_env(|key| std::env::var(key).ok());
+        event_loop(terminal, app)
+    })
+}
+
+/// What a screen learns while the terminal is being taken over.
+pub(crate) struct Session {
+    pub(crate) config: Config,
+    /// Whether the terminal reports Shift+Enter distinctly (kitty keyboard protocol).
+    pub(crate) shift_enter: bool,
+}
+
+/// Own the terminal for `run`: palette, alternate screen, mouse, paste and keyboard modes
+/// on the way in, all of it undone on the way out, whatever `run` returns. Document and
+/// code reviews both start here.
+pub(crate) fn with_terminal<T>(
+    run: impl FnOnce(&mut ratatui::DefaultTerminal, Session) -> Result<T>,
+) -> Result<T> {
     // Settle the palette before the screen is ours: the background-colour query talks to
     // the terminal directly, and it must not race the alternate screen or the event loop.
     // A config that fails to parse never kept the plain TUI from starting; it still does
@@ -488,20 +626,15 @@ fn run_review(build: impl FnOnce(usize) -> Result<App>) -> Result<Option<Decisio
         &config.colors,
     );
     let mut terminal = ratatui::init();
+    #[cfg(unix)]
+    crate::hangup::watch();
     execute!(stdout(), EnableMouseCapture)?;
     // Shift+Enter is only distinguishable from Enter where the kitty keyboard protocol
     // holds end to end (terminal, and any multiplexer in between). Ask for it; the flag
     // gates the compose box's hint so it never advertises a key that cannot arrive.
     let shift_enter = ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
     claim_input(shift_enter);
-    let width = doc_width(terminal.size().map_or(120, |s| s.width));
-    let result = build(width).and_then(|mut app| {
-        app.shift_enter = shift_enter;
-        app.keys = config.keys;
-        app.ui = config.ui;
-        app.editor = crate::editor::from_env(|key| std::env::var(key).ok());
-        event_loop(&mut terminal, app)
-    });
+    let result = run(&mut terminal, Session { config, shift_enter });
     release_input(shift_enter);
     ratatui::restore();
     result
@@ -555,6 +688,7 @@ fn run_editor(
 
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> Result<Option<Decision>> {
     app.clipboard = true;
+    app.start_pi_link();
     let mut dirty = true;
     while !app.quit {
         if let Some(request) = app.take_editor_request() {
@@ -564,6 +698,7 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> Result<O
         }
         dirty |= app.poll_file_search();
         dirty |= app.poll_disk();
+        dirty |= app.poll_pi();
         if dirty {
             let started = Instant::now();
             terminal.draw(|frame| app.draw(frame))?;
@@ -678,4 +813,20 @@ fn snapshot(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, reason = "tests assert by panicking")]
+mod tests {
+    use super::last_options;
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|&arg| arg.to_owned()).collect()
+    }
+
+    #[test]
+    fn last_offers_the_configured_count_and_pick_overrides_it() {
+        assert_eq!(last_options(&args(&["--newest"]), 60).expect("parses").pick, 60);
+        assert_eq!(last_options(&args(&["--pick", "5"]), 60).expect("parses").pick, 5);
+    }
 }

@@ -7,13 +7,14 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
 use super::{App, Focus, GUTTER, Geometry, Mode, TOOLBAR};
 use crate::gate::Gate;
 use crate::keys::Action;
 use crate::theme::palette;
+use crate::ui::compose;
 
 const RAIL_WIDTH: u16 = 36;
 const RAIL_MIN_WIDTH: u16 = 28;
@@ -22,7 +23,6 @@ const RAIL_MIN_TOTAL_WIDTH: u16 = 80;
 const TREE_WIDTH: u16 = 28;
 /// Below this the tree is hidden unless toggled on; Tab still reaches it.
 pub(super) const TREE_MIN_TOTAL_WIDTH: u16 = 120;
-const COMPOSE_WIDTH: u16 = 64;
 
 /// An unread note's card and the header's count. A fixed 256-colour orange: ANSI yellow,
 /// the comment colour, already looks orange in many themes.
@@ -53,7 +53,7 @@ impl App {
             Constraint::Length(self.header_height(area.width)),
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(1),
+            Constraint::Length(self.footer_height(area.width)),
         ])
         .areas(area);
 
@@ -85,12 +85,20 @@ impl App {
             Constraint::Length(rail_width),
         ])
         .areas(body);
+        let old_height = self.geometry.doc.height;
         self.geometry = Geometry { tree, doc, ..Geometry::default() };
 
-        if self.open.layout.width != usize::from(doc.width) {
-            self.open.layout.reflow(usize::from(doc.width));
+        // A layout is at least one column wide, so an empty pane must not count as a resize.
+        let layout_width = usize::from(doc.width).max(1);
+        if self.open.layout.width != layout_width {
+            self.open.layout.reflow(layout_width);
             self.clear_selection();
             self.scroll_by(0);
+            // Clearing the selection can change the footer's height, so lay out again.
+            return self.draw(frame);
+        }
+        if doc.height < old_height {
+            self.keep_focus_in_view(old_height);
         }
 
         self.draw_header(frame, header);
@@ -128,6 +136,7 @@ impl App {
             Mode::Archive => self.draw_archive(frame),
             Mode::ReviewMenu => self.draw_review_menu(frame),
             Mode::Keys => self.draw_key_list(frame),
+            Mode::PickTarget => self.draw_pi_picker(frame),
             Mode::Browse
             | Mode::ConfirmQuit
             | Mode::ConfirmRemove(_)
@@ -337,13 +346,14 @@ impl App {
         self.geometry.toolbar = Some((rect, spans));
     }
 
-    /// The compose box: at the pending selection when there is one, else over the rail
-    /// bubble being edited, else centered.
-    /// The compose box title; the Shift+Enter hint appears only when the terminal
-    /// actually distinguishes it, so the hint is never a lie.
-    /// `Ctrl-T` saves a new or edited comment as a thread, so an attached box names it.
-    /// Worded short so the longest title still fits [`COMPOSE_WIDTH`] whole.
+    /// The compose box title, or its discard question. The Shift+Enter hint appears only
+    /// when the terminal actually distinguishes it, so the hint is never a lie. `Ctrl-T`
+    /// saves a new or edited comment as a thread, so an attached box names it. Worded short
+    /// so the longest title fits the default box width whole.
     fn compose_title(&self, verb: &str) -> String {
+        if self.compose.is_asking() {
+            return self.compose.heading(verb, self.shift_enter, &self.keys);
+        }
         let newline = if self.shift_enter { "shift+\u{23ce} newline" } else { "a-\u{23ce} newline" };
         let thread = if self.attached_session().is_some()
             && match &self.mode {
@@ -358,41 +368,38 @@ impl App {
         format!(" {verb} \u{b7} \u{23ce} save{thread} \u{b7} {newline} \u{b7} esc cancel ")
     }
 
-    fn draw_compose(&self, frame: &mut Frame, title: &str) {
-        let wrap_width = usize::from(COMPOSE_WIDTH.saturating_sub(3));
-        let (lines, cursor_row, cursor_col) = self.compose.wrapped(wrap_width);
-        let content_rows = lines.len().clamp(1, 8);
-        let height = content_rows as u16 + 2;
-        let rect = self
-            .float_origin(height, COMPOSE_WIDTH)
-            .or_else(|| self.edit_origin(height, COMPOSE_WIDTH))
-            .unwrap_or_else(|| {
-                let area = self.viewport(frame.area());
-                let width = COMPOSE_WIDTH.min(area.width);
-                Rect { x: area.x + (area.width - width) / 2, y: area.y + area.height / 2, width, height }
-            });
-        frame.render_widget(Clear, rect);
-        let boxed = Block::default()
-            .borders(Borders::ALL)
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(palette().comment))
-            .title(Span::styled(title.to_owned(), Style::new().dim()));
-        let inner = boxed.inner(rect);
-        frame.render_widget(boxed, rect);
-        // Keep the cursor's row visible when the comment is taller than the box.
-        let scroll = cursor_row.saturating_sub(content_rows - 1);
-        for (i, line) in lines.iter().skip(scroll).take(content_rows).enumerate() {
-            let row = Rect {
-                x: inner.x + 1,
-                y: inner.y + i as u16,
-                width: inner.width.saturating_sub(1),
-                height: 1,
-            };
-            frame.render_widget(Paragraph::new(Line::from(line.clone())), row);
+    /// `[ui] comment_width`, raised to where the title still fits on the box's two borders.
+    fn compose_width(&self) -> u16 {
+        self.ui.comment_width.max(38)
+    }
+
+    /// The columns the compose box wraps to: as last drawn or, for keys that arrive before
+    /// its first frame, as configured.
+    pub(super) fn compose_wrap(&self) -> usize {
+        match self.geometry.compose_wrap {
+            0 => usize::from(self.compose_width().saturating_sub(compose::CHROME)),
+            drawn => drawn,
         }
-        let cursor_x = inner.x + 1 + cursor_col as u16;
-        let cursor_y = inner.y + (cursor_row - scroll) as u16;
-        frame.set_cursor_position((cursor_x.min(inner.right().saturating_sub(1)), cursor_y));
+    }
+
+    /// The compose box: at the pending selection when there is one, else over the rail
+    /// bubble being edited, else centered. `[ui] comment_width` caps its width; a narrower
+    /// pane narrows it further.
+    fn compose_rect(&self, area: Rect, height: u16) -> Rect {
+        let width = self.compose_width();
+        self.float_origin(height, width).or_else(|| self.edit_origin(height, width)).unwrap_or_else(|| {
+            let area = self.viewport(area);
+            let width = width.min(area.width);
+            Rect { x: area.x + (area.width - width) / 2, y: area.y + area.height / 2, width, height }
+        })
+    }
+
+    fn draw_compose(&mut self, frame: &mut Frame, title: &str) {
+        let width = self.compose_rect(frame.area(), 1).width;
+        let wrap_width = usize::from(width.saturating_sub(compose::CHROME));
+        self.geometry.compose_wrap = wrap_width;
+        let rect = self.compose_rect(frame.area(), compose::height(&self.compose, wrap_width));
+        compose::draw(frame, rect, &self.compose, title);
     }
 
     fn edit_origin(&self, height: u16, width: u16) -> Option<Rect> {
@@ -447,16 +454,57 @@ impl App {
             frame.render_widget(Paragraph::new(Line::from(Span::raw(question).bold())), area);
             return;
         }
-        if self.mode == Mode::Browse && !self.undo_archive.is_empty() {
-            let label = self.keys.labelled(Action::UndoFinish, "Undo finish");
-            let label = format!(" {} ", label.as_deref().unwrap_or("Undo finish"));
+        let (text, hint_rows) = self.footer_text(area.width);
+        // A pane too short for any footer has no row to put the button on.
+        if let Some(label) = self.undo_label().filter(|_| area.height > 0) {
             let width = (label.width() as u16).min(area.width);
-            let rect = Rect { x: area.right() - width, y: area.y, width, height: area.height };
+            let y = area.bottom().saturating_sub(1);
+            let rect = Rect { x: area.right() - width, y, width, height: 1 };
             frame
                 .render_widget(Paragraph::new(label.as_str()).style(Style::new().fg(palette().accent)), rect);
             self.geometry.undo_button = Some(rect);
             area.width = area.width.saturating_sub(width);
         }
+        // Paired from the bottom, so a pane too short for every row keeps the one with the text.
+        for (index, (hints, y)) in hint_rows.iter().rev().zip((area.y..area.bottom()).rev()).enumerate() {
+            let row = Rect { y, height: 1, ..area };
+            let hints = if hints.is_empty() { String::new() } else { format!("{hints} ") };
+            let help_area = if index == 0 {
+                let [text_area, help_area] =
+                    Layout::horizontal([Constraint::Min(0), Constraint::Length(hints.width() as u16)])
+                        .areas(row);
+                frame.render_widget(Paragraph::new(Line::from(Span::raw(text.as_str()).dim())), text_area);
+                help_area
+            } else {
+                row
+            };
+            frame
+                .render_widget(Paragraph::new(Line::from(Span::raw(hints).dim()).right_aligned()), help_area);
+        }
+    }
+
+    /// The footer's rows at `width`; the questions that take it over need one.
+    fn footer_height(&self, width: u16) -> u16 {
+        if matches!(
+            self.mode,
+            Mode::ConfirmQuit | Mode::ConfirmClearAll | Mode::ConfirmRemove(_) | Mode::Search
+        ) {
+            return 1;
+        }
+        self.footer_text(width).1.len() as u16
+    }
+
+    /// The button that undoes a finished review, as drawn at the end of the footer.
+    fn undo_label(&self) -> Option<String> {
+        if self.mode != Mode::Browse || self.undo_archive.is_empty() {
+            return None;
+        }
+        let label = self.keys.labelled(Action::UndoFinish, "Undo finish");
+        Some(format!(" {} ", label.as_deref().unwrap_or("Undo finish")))
+    }
+
+    /// The footer's left text and its key hints in rows; the last row sits beside the text.
+    fn footer_text(&self, viewport_width: u16) -> (String, Vec<String>) {
         let orphans = self.open.store.orphans();
         // The status leads: it is the transient half of the line, and the name and counters
         // it pushes right are on screen for the whole session anyway.
@@ -476,34 +524,31 @@ impl App {
                 None => self.position_status(),
             },
         ]);
-        if self.viewport(frame.area()).width < RAIL_MIN_TOTAL_WIDTH {
+        if viewport_width < RAIL_MIN_TOTAL_WIDTH {
             parts.push("rail hidden: widen to ≥80 cols".into());
         }
+        let text = format!(" {}", parts.join(" · "));
+        let undo = self.undo_label().map_or(0, |label| label.width());
+        // One column stays free after the hints, and one between them and the text.
+        let width = usize::from(viewport_width).saturating_sub(undo + 1);
+        let beside_text = width.saturating_sub(text.width() + 1);
         let help = self.footer_help();
-        let help = if help.is_empty() { String::new() } else { format!("{} ", help.join(" · ")) };
-        // The status must stay readable at any width, so the key help yields columns to it
-        // (and is clipped) rather than the other way round.
-        let status_width = self.status.as_ref().map_or(0, |s| s.width() + 1) as u16;
-        let available = area.width.saturating_sub(status_width.max(10));
         // The thread panel and the toolbar are answered on the spot; elsewhere the pointer
-        // to the key list leads when the whole line fits.
-        let help = if matches!(self.mode, Mode::Thread(_)) || self.pending.is_some() {
-            help
+        // to the key list leads when it costs no row and no hint.
+        let rows = if matches!(self.mode, Mode::Thread(_)) || self.pending.is_some() {
+            crate::ui::hints::flow(&help, width, beside_text)
         } else {
-            super::keys::with_pointer(help, available)
+            super::keys::with_pointer(&help, width, beside_text)
         };
-        let help_width = (help.width() as u16).min(available);
-        let [left_area, right_area] =
-            Layout::horizontal([Constraint::Min(10), Constraint::Length(help_width)]).areas(area);
-        frame.render_widget(
-            Paragraph::new(Line::from(Span::raw(format!(" {}", parts.join(" · "))).dim())),
-            left_area,
-        );
-        frame.render_widget(Paragraph::new(Line::from(Span::raw(help).dim()).right_aligned()), right_area);
+        (text, rows)
     }
 
     /// The key help for the focused pane, in the user's keys.
     fn footer_help(&self) -> Vec<String> {
+        // A text box takes every key and its border names the ones it answers.
+        if matches!(self.mode, Mode::Compose | Mode::Edit(_) | Mode::AttachImage(_)) {
+            return Vec::new();
+        }
         // Each hint names its action's first key; an unbound action drops out of the line.
         let key = |action, label| self.keys.labelled(action, label);
         let bare = |hint: String| (!hint.is_empty()).then_some(hint);
@@ -526,6 +571,14 @@ impl App {
         let note = self.current_note();
         let has_images = note.as_deref().is_some_and(|id| self.open.store.has_images(id));
         let remove_image = has_images.then(|| key(Action::RemoveImage, "remove image")).flatten();
+        // One hint for both: the footer has to fit 80 columns.
+        let marks = [Action::LooksGood, Action::Delete]
+            .map(|action| self.keys.hint(action))
+            .into_iter()
+            .filter(|hint| !hint.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        let marks = bare(marks).map(|keys| format!("{keys} mark"));
         let help: Vec<Option<String>> = match self.focus {
             _ if matches!(self.mode, Mode::Thread(_)) => {
                 return ["enter reply", "ctrl-n note", "ctrl-t retry", "pgup/pgdn scroll"]
@@ -573,6 +626,7 @@ impl App {
                 key(Action::MoveCursor, "move"),
                 key(Action::Visual, "select"),
                 key(Action::Comment, "comment"),
+                marks,
                 note.is_some().then(|| key(Action::AttachImage, "image")).flatten(),
                 remove_image,
                 key(Action::Send, "send"),
@@ -589,11 +643,4 @@ impl App {
             if self.tree.is_some() && self.pending.is_none() { key(Action::QuickOpen, "find") } else { None };
         help.into_iter().chain([find]).flatten().collect()
     }
-}
-
-/// A picker's bottom help: the arrows that move its cursor, then the bound keys.
-pub(super) fn picker_help(moves: &str, keys: impl IntoIterator<Item = Option<String>>) -> String {
-    let parts: Vec<String> =
-        std::iter::once(format!("\u{2191}\u{2193} {moves}")).chain(keys.into_iter().flatten()).collect();
-    format!(" {} ", parts.join(" \u{b7} "))
 }

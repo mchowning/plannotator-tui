@@ -152,12 +152,16 @@ const KEYS_HELP: &str = " j/k scroll \u{b7} / filter \u{b7} ? or esc close ";
 const NO_MATCH: &str = "no keys match";
 
 /// The key help's pointer to this list.
-const POINTER: &str = "? keys \u{b7} ";
+const POINTER: &str = "? keys";
 
-/// `help` with the pointer in front when the whole of it fits in `available` columns.
-pub(super) fn with_pointer(help: String, available: u16) -> String {
-    let pointed = format!("{POINTER}{help}");
-    if pointed.width() <= usize::from(available) { pointed } else { help }
+/// `help` flowed into footer rows as [`crate::ui::hints::flow`] does, with the pointer in
+/// front when that takes no extra row and drops no hint.
+pub(super) fn with_pointer(help: &[String], width: usize, last_width: usize) -> Vec<String> {
+    let plain = crate::ui::hints::flow(help, width, last_width);
+    let pointed: Vec<String> = std::iter::once(POINTER.to_owned()).chain(help.iter().cloned()).collect();
+    let rows = crate::ui::hints::flow(&pointed, width, last_width);
+    let shown = rows.iter().filter(|row| !row.is_empty()).cloned().collect::<Vec<_>>().join(" \u{b7} ");
+    if rows.len() == plain.len() && shown == pointed.join(" \u{b7} ") { rows } else { plain }
 }
 
 impl App {

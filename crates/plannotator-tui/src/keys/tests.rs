@@ -85,19 +85,26 @@ fn an_empty_list_unbinds_the_action() {
 }
 
 #[test]
-fn an_exact_ctrl_binding_wins_over_a_plain_one_earlier_in_the_context() {
-    // `up` comes before `page-up` in the document, and its plain `k` also matches ctrl+k.
+fn a_ctrl_binding_and_a_plain_one_on_the_same_letter_stay_apart() {
     let keymap = parse("page-up = [\"ctrl+k\"]\n").expect("parses");
     assert_eq!(keymap.action(&press(KeyCode::Char('k'), KeyModifiers::CONTROL), DOCUMENT), Some(PageUp));
     assert_eq!(keymap.action(&press(KeyCode::Char('k'), KeyModifiers::NONE), DOCUMENT), Some(Up));
 }
 
 #[test]
-fn a_plain_binding_still_answers_ctrl_when_no_ctrl_binding_claims_it() {
-    // The defaults keep their behaviour: no action binds ctrl+j, so it still moves down.
+fn a_plain_binding_does_not_answer_ctrl() {
     let keymap = Keymap::default();
-    assert_eq!(keymap.action(&press(KeyCode::Char('j'), KeyModifiers::CONTROL), DOCUMENT), Some(Down));
+    assert_eq!(keymap.action(&press(KeyCode::Char('j'), KeyModifiers::CONTROL), DOCUMENT), None);
+    assert_eq!(keymap.action(&press(KeyCode::Down, KeyModifiers::CONTROL), DOCUMENT), None);
+    assert!(!keymap.is(LooksGood, &press(KeyCode::Char('a'), KeyModifiers::CONTROL)));
     assert_eq!(keymap.action(&press(KeyCode::Char('d'), KeyModifiers::CONTROL), DOCUMENT), Some(PageDown));
+}
+
+#[test]
+fn a_plain_binding_answers_altgr_which_windows_reports_as_ctrl_and_alt() {
+    let keymap = Keymap::default();
+    let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+    assert!(keymap.is(LineEnd, &press(KeyCode::Char('$'), altgr)));
 }
 
 #[test]
@@ -136,6 +143,22 @@ fn a_config_that_gave_approves_key_away_still_loads() {
 }
 
 #[test]
+fn word_end_and_visual_line_yield_to_an_older_config() {
+    let keymap = Keymap::default();
+    assert_eq!(keymap.action(&press(KeyCode::Char('e'), KeyModifiers::NONE), MOTION), Some(WordEnd));
+    assert_eq!(keymap.action(&press(KeyCode::Char('V'), KeyModifiers::SHIFT), DOCUMENT), Some(VisualLine));
+    assert_eq!(parse("right = [\"e\"]\n").expect("an older config keeps loading").hint(WordEnd), "");
+    assert_eq!(parse("comment = [\"V\"]\n").expect("an older config keeps loading").hint(VisualLine), "");
+}
+
+#[test]
+fn looks_good_and_delete_on_a_block_never_conflict_with_a_document_key() {
+    let keymap = parse("looks-good = [\"j\"]\nclear-block = [\"d\"]\n").expect("loads as it did");
+    assert_eq!(keymap.action(&press(KeyCode::Char('j'), KeyModifiers::NONE), DOCUMENT), Some(Down));
+    assert_eq!(keymap.action(&press(KeyCode::Char('d'), KeyModifiers::NONE), DOCUMENT), Some(ClearBlock));
+}
+
+#[test]
 fn copy_is_y_on_a_waiting_selection_and_yields_to_an_older_config() {
     let keymap = Keymap::default();
     assert_eq!(keymap.action(&press(KeyCode::Char('y'), KeyModifiers::NONE), TOOLBAR), Some(CopySelection));
@@ -144,4 +167,12 @@ fn copy_is_y_on_a_waiting_selection_and_yields_to_an_older_config() {
     assert_eq!(keymap.hint(CopySelection), "");
     assert_eq!(keymap.hint(Approve), "A");
     assert_eq!(parse("copy = [\"Y\"]\n").expect("rebinds").hint(CopySelection), "Y");
+}
+
+#[test]
+fn shift_with_a_lowercase_letter_counts_as_the_capital() {
+    let keymap = Keymap::default();
+    assert_eq!(keymap.action(&press(KeyCode::Char('x'), KeyModifiers::SHIFT), DOCUMENT), Some(ClearAll));
+    assert!(keymap.is(Bottom, &press(KeyCode::Char('g'), KeyModifiers::SHIFT)));
+    assert!(!keymap.is(Bottom, &press(KeyCode::Char('g'), KeyModifiers::NONE)));
 }
