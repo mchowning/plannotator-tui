@@ -180,7 +180,9 @@ fn a_click_outside_the_list_closes_it_and_one_inside_does_not() {
     let rect = app.geometry.keys.expect("rect");
     mouse(&mut app, MouseEventKind::Down(MouseButton::Left), rect.x + 2, rect.y + 2);
     assert_eq!(app.mode, Mode::Keys, "a click inside keeps it open");
-    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, rect.bottom() + 1);
+    // Beside the list: with every key in it, it can be as tall as the screen.
+    assert!(rect.x > 0, "the list is centred: {rect:?}");
+    mouse(&mut app, MouseEventKind::Down(MouseButton::Left), 0, rect.y + 2);
     assert_eq!(app.mode, Mode::Browse);
 }
 
@@ -376,8 +378,9 @@ fn a_question_mark_does_not_open_the_list_from_prompts_pickers_or_menus() {
 fn the_key_help_starts_with_the_pointer_when_it_fits() {
     let (_root, mut app, _) = file_app("pointer-doc");
     assert!(
-        footer(&mut app, 160)
-            .ends_with(" ? keys · i move · v select · c comment · a/d mark · E send · tab · q quit"),
+        footer(&mut app, 160).ends_with(
+            " ? keys · i move · v select · c comment · a/d mark · E send · / search · tab · q quit"
+        ),
         "{:?}",
         footer(&mut app, 160)
     );
@@ -386,7 +389,8 @@ fn the_key_help_starts_with_the_pointer_when_it_fits() {
     app.status = None;
     app.focus = Focus::Rail;
     assert!(
-        footer(&mut app, 160).ends_with(" ? keys · j/k · e edit · x remove · I image · tab · q quit"),
+        footer(&mut app, 160)
+            .ends_with(" ? keys · j/k · e edit · x remove · I image · z hide · tab · q quit"),
         "{:?}",
         footer(&mut app, 160)
     );
@@ -405,7 +409,9 @@ fn the_key_help_starts_with_the_pointer_when_it_fits() {
 fn the_key_help_is_todays_when_the_pointer_does_not_fit() {
     let (_root, mut app, _) = reply_app("pointer-narrow");
     app.roam = true;
-    // At 70 columns the hints fill one row above the text; the pointer would need another.
+    // At 70 columns the hints fill one row above the text, and a status leaves no room
+    // beside it for the hint the pointer would push off that row.
+    app.set_status("restored 3 notes from the archive".to_owned());
     let screen = draw(&mut app, 70, 24);
     let line = screen.lines().rev().nth(1).expect("the hints row").trim_end().to_owned();
     assert!(

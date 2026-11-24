@@ -41,7 +41,7 @@ pub(crate) enum Action {
     OpenInEditor,
     PickMessage,
     QuickOpen,
-    /// Choose which running Pi session Send goes to (`docs/spec-pi-link.md`).
+    /// Choose which agent Send goes to: a Pi session or a Herdr agent (`docs/spec-pi-link.md`).
     PickTarget,
     ReviewMenu,
     ResendAll,
@@ -64,11 +64,14 @@ pub(crate) enum Action {
     /// Copy the waiting selection to the clipboard.
     #[serde(rename = "copy")]
     CopySelection,
+    /// Copy the selected lines of the code review's diff. Its own action, so the keys a
+    /// config gave the diff before it existed keep their meaning; it takes `copy`'s keys
+    /// when only those are set.
+    CopyLines,
     Yes,
     No,
     Help,
     GeneralComment,
-    Search,
     Next,
     Previous,
     Thread,
@@ -79,6 +82,8 @@ pub(crate) enum Action {
     Suggest,
     /// Comment on the whole file under the cursor.
     FileComment,
+    /// Comment on the whole change: a review-level note on no file.
+    ChangeComment,
     NextHunk,
     PreviousHunk,
     NextFile,
@@ -86,22 +91,70 @@ pub(crate) enum Action {
     /// Split or unified diff.
     ToggleLayout,
     ToggleWrap,
-    /// Show or hide the diff's file list.
+    /// Hide the code review's changes that only touch whitespace, or show them again.
+    ToggleWhitespace,
+    /// Show the diff's file list and move to it, or close it from there.
     ToggleFiles,
+    /// Filter the code review's file list by name.
+    FilterFiles,
+    /// Pick the kinds of file the code review shows: code, tests, docs, config, generated.
+    FilterKinds,
+    /// Hide the files marked viewed from the code review, or show them again.
+    HideViewed,
+    /// Mark the file under the cursor viewed, or not (`docs/spec-review-progress.md`).
+    ToggleViewed,
+    /// The next or previous file not marked viewed, wrapping around.
+    NextUnviewed,
+    PreviousUnviewed,
+    /// The reading column, by eight columns.
+    NarrowColumn,
+    WidenColumn,
+    /// The code review's file list, by four columns. Its own action, so a config that gave
+    /// `<` or `>` to a code review key before the list existed keeps the reading column's.
+    NarrowFiles,
+    WidenFiles,
+    /// The code review's notes panel, by four columns.
+    NarrowNotes,
+    WidenNotes,
+    /// The whole file under the cursor as it is now, or back to the diff.
+    WholeFile,
+    /// The whole file as it was before the change (its base), or back to the diff.
+    WholeBase,
+    /// Hide the notes rail, or show it again, in the document and in the code review.
+    ToggleNotes,
+    /// Find text in the open document.
+    Search,
+    /// The next or previous match of the last search, wrapping at either end.
+    NextMatch,
+    PreviousMatch,
+    /// Search for the identifier on the line and go to its definition.
+    GoToDefinition,
+    /// Back to the place before a jump, and forward again.
+    JumpBack,
+    JumpForward,
+    /// The code review's diff settings: layout, wrap, line numbers, colours, split ratio.
+    DiffSettings,
+    /// Move the line between a split diff's sides left or right: less or more of the old side.
+    SplitLeft,
+    SplitRight,
 }
 
 use Action::{
-    Approve, Archive, AttachImage, Back, Bottom, ClearAll, ClearBlock, Comment, Confirm, CopySelection,
-    CycleFocus, Delete, Down, Edit, FinishReview, GeneralComment, Help, Interrupt, Left, LineEnd, LineStart,
-    LooksGood, MoveCursor, Next, No, OpenInEditor, PageDown, PageUp, PickMessage, PickTarget, Previous,
-    QuickOpen, Quit, Reload, Remove, RemoveImage, ResendAll, Resolve, ReviewMenu, Right, Search, Send,
-    SendAndClose, Thread, ToggleHidden, ToggleTree, ToggleUnread, Top, UndoFinish, Up, Visual, VisualLine,
-    WordBack, WordEnd, WordForward, Yes,
+    Approve, Archive, AttachImage, Back, Bottom, ClearAll, ClearBlock, Comment, Confirm, CopyLines,
+    CopySelection, CycleFocus, Delete, Down, Edit, FinishReview, GeneralComment, Help, Interrupt, Left,
+    LineEnd, LineStart, LooksGood, MoveCursor, Next, No, OpenInEditor, PageDown, PageUp, PickMessage,
+    PickTarget, Previous, QuickOpen, Quit, Reload, Remove, RemoveImage, ResendAll, Resolve, ReviewMenu,
+    Right, Send, SendAndClose, Thread, ToggleHidden, ToggleTree, ToggleUnread, Top, UndoFinish, Up, Visual,
+    VisualLine, WordBack, WordEnd, WordForward, Yes,
 };
 use Action::{
-    FileComment, NextFile, NextHunk, PreviousFile, PreviousHunk, Suggest, ToggleFiles, ToggleLayout,
-    ToggleWrap,
+    ChangeComment, FileComment, NextFile, NextHunk, NextMatch, NextUnviewed, PreviousFile, PreviousHunk,
+    PreviousMatch, PreviousUnviewed, Search, Suggest, ToggleFiles, ToggleLayout, ToggleViewed, ToggleWrap,
+    WholeBase, WholeFile,
 };
+use Action::{DiffSettings, SplitLeft, SplitRight, ToggleWhitespace};
+use Action::{FilterFiles, FilterKinds, GoToDefinition, HideViewed, JumpBack, JumpForward};
+use Action::{NarrowColumn, NarrowFiles, NarrowNotes, ToggleNotes, WidenColumn, WidenFiles, WidenNotes};
 
 /// Browsing, before the focused pane gets the key. `thread` and `resolve` act on the
 /// selected note and only while the rail has focus; they are here so their Ctrl keys win
@@ -128,6 +181,7 @@ pub(crate) const GLOBAL: &[Action] = &[
     Thread,
     Resolve,
     PickTarget,
+    ToggleNotes,
 ];
 pub(crate) const TREE: &[Action] = &[Down, Up, Confirm, Right, ToggleHidden, Back];
 /// `next` and `previous` step through unread notes here; `left` goes back to the document.
@@ -147,16 +201,13 @@ pub(crate) const RAIL: &[Action] = &[
     Back,
     Left,
 ];
-/// `attach-image` and `remove-image` act on the selected block's note here; `next` and
-/// `previous` step through search matches, and `right` goes to the rail.
+/// `attach-image` and `remove-image` act on the selected block's note here, and `right`
+/// goes to the rail.
 pub(crate) const DOCUMENT: &[Action] = &[
     Back,
     Visual,
     VisualLine,
     MoveCursor,
-    Search,
-    Next,
-    Previous,
     Down,
     Up,
     Left,
@@ -171,6 +222,11 @@ pub(crate) const DOCUMENT: &[Action] = &[
     ClearAll,
     AttachImage,
     RemoveImage,
+    NarrowColumn,
+    WidenColumn,
+    Search,
+    NextMatch,
+    PreviousMatch,
 ];
 /// Marking the selected block, tried only when no `DOCUMENT` action claims the key. They sit
 /// outside `SHARED` so a config that gave `a` or `d` to a document action keeps loading.
@@ -193,7 +249,7 @@ pub(crate) const CONFIRM_CLEAR: &[Action] = &[Yes, No, Back];
 pub(crate) const MENU: &[Action] =
     &[Down, Up, Confirm, Back, ReviewMenu, Interrupt, ResendAll, FinishReview, UndoFinish, Archive];
 pub(crate) const PICK: &[Action] = &[Down, Up, PageDown, PageUp, Top, Bottom, Confirm, Back, Quit];
-/// The Pi picker: up and down as in the message picker; `pick-target` again closes it.
+/// The agent picker: up and down as in the message picker; `pick-target` again closes it.
 pub(crate) const PICK_TARGET: &[Action] = &[Down, Up, Confirm, Back, PickTarget, Interrupt];
 pub(crate) const ARCHIVE: &[Action] = &[Down, Up, Confirm, Back, Archive, Quit, Interrupt];
 
@@ -208,9 +264,14 @@ pub(crate) const REVIEW_GLOBAL: &[Action] = &[
     ResendAll,
     FinishReview,
     UndoFinish,
+    ChangeComment,
     Reload,
     PickTarget,
     Help,
+    ToggleNotes,
+    NarrowNotes,
+    WidenNotes,
+    DiffSettings,
 ];
 /// The diff. `left` and `right` pick the old and the new side.
 pub(crate) const DIFF: &[Action] = &[
@@ -234,14 +295,57 @@ pub(crate) const DIFF: &[Action] = &[
     Right,
     ToggleLayout,
     ToggleWrap,
+    ToggleWhitespace,
     ToggleFiles,
+    FilterFiles,
+    FilterKinds,
+    HideViewed,
+    ToggleViewed,
+    NextUnviewed,
+    PreviousUnviewed,
+    WholeFile,
+    WholeBase,
+    GoToDefinition,
+    JumpBack,
+    JumpForward,
+    NarrowFiles,
+    WidenFiles,
+    SplitLeft,
+    SplitRight,
     Confirm,
+    CopyLines,
 ];
+/// The code review's file list.
+pub(crate) const FILES: &[Action] = &[
+    Down,
+    Up,
+    PageDown,
+    PageUp,
+    Top,
+    Bottom,
+    Confirm,
+    Back,
+    Left,
+    Right,
+    ToggleFiles,
+    FilterFiles,
+    FilterKinds,
+    HideViewed,
+    ToggleViewed,
+    NarrowFiles,
+    WidenFiles,
+];
+/// The kind picker over the file list; Space turns a row on or off.
+pub(crate) const KINDS: &[Action] = &[Down, Up, Confirm, Back, FilterKinds, Interrupt];
 /// The code review's notes rail.
 pub(crate) const NOTES: &[Action] = &[Down, Up, Confirm, Edit, Remove, Back];
 pub(crate) const REVIEW_MENU: &[Action] =
-    &[Down, Up, Confirm, Back, ReviewMenu, Interrupt, ResendAll, FinishReview, UndoFinish];
-pub(crate) const HELP: &[Action] = &[Back, Help, Quit, Interrupt];
+    &[Down, Up, Confirm, Back, ReviewMenu, Interrupt, ChangeComment, ResendAll, FinishReview, UndoFinish];
+/// The code review's diff settings: up and down pick a setting, left and right change it,
+/// Enter (and Space) moves it on; the settings key again closes the menu.
+pub(crate) const SETTINGS: &[Action] = &[Down, Up, Left, Right, Confirm, Back, DiffSettings, Interrupt];
+/// The code review's key help: the motions scroll it when it does not fit; the rest close it.
+pub(crate) const HELP: &[Action] = &[Back, Help, Quit, Interrupt, Down, Up, PageDown, PageUp];
 
 /// Contexts that read the same keypress: the global keys come first while browsing, and
 /// roaming tries the motions before the document's own keys.
@@ -260,7 +364,10 @@ const SHARED: &[&[&[Action]]] = &[
     &[ARCHIVE],
     &[REVIEW_GLOBAL, DIFF],
     &[REVIEW_GLOBAL, NOTES],
+    &[REVIEW_GLOBAL, FILES],
+    &[KINDS],
     &[REVIEW_MENU],
+    &[SETTINGS],
     &[HELP],
 ];
 
@@ -419,11 +526,11 @@ const DEFAULTS: &[(Action, &[Key])] = &[
     (LooksGood, &[ch('a')]),
     (Delete, &[ch('d')]),
     (CopySelection, &[ch('y')]),
+    (CopyLines, &[ch('y')]),
     (Yes, &[ch('y'), ch('Y')]),
     (No, &[ch('n'), ch('N')]),
     (Help, &[ch('?')]),
     (GeneralComment, &[ch('C')]),
-    (Search, &[ch('/')]),
     (Next, &[ch('n')]),
     (Previous, &[ch('N')]),
     (Thread, &[ctrl('t')]),
@@ -431,18 +538,62 @@ const DEFAULTS: &[(Action, &[Key])] = &[
     (ToggleUnread, &[ch('u')]),
     (Suggest, &[ch('s')]),
     (FileComment, &[ch('C')]),
+    (ChangeComment, &[ch('M')]),
     (NextHunk, &[ch(']')]),
     (PreviousHunk, &[ch('[')]),
     (NextFile, &[ch('n')]),
     (PreviousFile, &[ch('N')]),
     (ToggleLayout, &[ch('u')]),
     (ToggleWrap, &[ch('w')]),
+    (ToggleWhitespace, &[ch('W')]),
     (ToggleFiles, &[ch('f')]),
+    (FilterFiles, &[ch('/')]),
+    (FilterKinds, &[ch('t')]),
+    (HideViewed, &[ch('H')]),
+    (ToggleViewed, &[ch('x')]),
+    // `n` with Ctrl: the next file, skipping viewed ones. Ctrl+Shift+N reaches most
+    // terminals as Ctrl+N, so the backward jump has no default key.
+    (NextUnviewed, &[ctrl('n')]),
+    (PreviousUnviewed, &[]),
+    (NarrowColumn, &[ch('<')]),
+    (WidenColumn, &[ch('>')]),
+    (NarrowFiles, &[ch('<')]),
+    (WidenFiles, &[ch('>')]),
+    (NarrowNotes, &[ch('}')]),
+    (WidenNotes, &[ch('{')]),
+    (WholeFile, &[ch('o')]),
+    (WholeBase, &[ch('O')]),
+    (ToggleNotes, &[ch('z')]),
+    (Search, &[ch('/')]),
+    (NextMatch, &[ch('n')]),
+    (PreviousMatch, &[ch('N')]),
+    (GoToDefinition, &[ch('d')]),
+    (JumpBack, &[ctrl('o')]),
+    // Ctrl+I is Tab in terminals that do not tell them apart; there `cycle-focus` gets it.
+    (JumpForward, &[ctrl('i')]),
+    (DiffSettings, &[ch(',')]),
+    (SplitLeft, &[ch('(')]),
+    (SplitRight, &[ch(')')]),
 ];
 
 /// Actions added after configs were written: `approve` (live only in a gated review), `copy`
-/// (on a waiting selection), `word-end`, `visual-line`, and the code review's own.
+/// (on a waiting selection), `word-end`, `visual-line`, the code review's own, the reading
+/// column's, `toggle-notes` and search. The newest come first (`toggle-whitespace`, then
+/// `diff-settings`, `split-left` and `split-right`, then `copy-lines`), so they yield a key
+/// before an older action does. The fork's own (`general-comment`, the rail's `next`,
+/// `previous` and `toggle-unread`, `thread` and `resolve`) come before all of them.
 const LATE: &[Action] = &[
+    GeneralComment,
+    Next,
+    Previous,
+    ToggleUnread,
+    Thread,
+    Resolve,
+    ToggleWhitespace,
+    DiffSettings,
+    SplitLeft,
+    SplitRight,
+    CopyLines,
     Approve,
     CopySelection,
     WordEnd,
@@ -456,7 +607,29 @@ const LATE: &[Action] = &[
     ToggleLayout,
     ToggleWrap,
     ToggleFiles,
+    FilterFiles,
+    FilterKinds,
+    HideViewed,
+    ToggleViewed,
+    NextUnviewed,
+    PreviousUnviewed,
     Help,
+    ChangeComment,
+    NarrowColumn,
+    WidenColumn,
+    NarrowFiles,
+    WidenFiles,
+    NarrowNotes,
+    WidenNotes,
+    WholeFile,
+    WholeBase,
+    ToggleNotes,
+    Search,
+    NextMatch,
+    PreviousMatch,
+    GoToDefinition,
+    JumpBack,
+    JumpForward,
 ];
 
 /// The keys bound to each action. A `[keys]` entry replaces that action's keys and leaves the
@@ -476,13 +649,18 @@ impl<'de> Deserialize<'de> for Keymap {
         let entries = BTreeMap::<Action, Vec<Key>>::deserialize(deserializer)?;
         let user_keys: Vec<Key> = entries.values().flatten().copied().collect();
         let unset: Vec<Action> = LATE.iter().copied().filter(|late| !entries.contains_key(late)).collect();
+        // Copying in the diff follows the keys a config gave `copy`, unless it says otherwise.
+        let copy = entries.get(&CopySelection).filter(|_| !entries.contains_key(&CopyLines)).cloned();
         keymap.0.extend(entries);
+        if let Some(keys) = copy {
+            keymap.0.insert(CopyLines, keys);
+        }
         // Their default keys yield to a config that gives those keys to another action, so
         // a config that loaded before they existed still loads.
         for late in unset {
             let taken =
                 keymap.0.get(&late).is_some_and(|keys| keys.iter().any(|key| user_keys.contains(key)));
-            if taken && keymap.check().is_err() {
+            if taken && keymap.clashes(late) {
                 keymap.0.insert(late, Vec::new());
             }
         }
@@ -520,6 +698,18 @@ impl Keymap {
 
     fn keys(&self, action: Action) -> &[Key] {
         self.0.get(&action).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether one of `action`'s keys means another action where both read the keypress.
+    fn clashes(&self, action: Action) -> bool {
+        SHARED.iter().any(|contexts| {
+            let actions: Vec<Action> = contexts.iter().copied().flatten().copied().collect();
+            actions.contains(&action)
+                && self
+                    .keys(action)
+                    .iter()
+                    .any(|key| actions.iter().any(|&other| other != action && self.keys(other).contains(key)))
+        })
     }
 
     /// No key may mean two actions where both read the same keypress.
@@ -597,11 +787,11 @@ impl Action {
             Self::LooksGood => "looks-good",
             Self::Delete => "delete",
             Self::CopySelection => "copy",
+            Self::CopyLines => "copy-lines",
             Self::Yes => "yes",
             Self::No => "no",
             Self::Help => "help",
             Self::GeneralComment => "general-comment",
-            Self::Search => "search",
             Self::Next => "next",
             Self::Previous => "previous",
             Self::Thread => "thread",
@@ -609,13 +799,39 @@ impl Action {
             Self::ToggleUnread => "toggle-unread",
             Self::Suggest => "suggest",
             Self::FileComment => "file-comment",
+            Self::ChangeComment => "change-comment",
             Self::NextHunk => "next-hunk",
             Self::PreviousHunk => "previous-hunk",
             Self::NextFile => "next-file",
             Self::PreviousFile => "previous-file",
             Self::ToggleLayout => "toggle-layout",
             Self::ToggleWrap => "toggle-wrap",
+            Self::ToggleWhitespace => "toggle-whitespace",
             Self::ToggleFiles => "toggle-files",
+            Self::FilterFiles => "filter-files",
+            Self::FilterKinds => "filter-kinds",
+            Self::HideViewed => "hide-viewed",
+            Self::ToggleViewed => "toggle-viewed",
+            Self::NextUnviewed => "next-unviewed",
+            Self::PreviousUnviewed => "previous-unviewed",
+            Self::NarrowColumn => "narrow-column",
+            Self::WidenColumn => "widen-column",
+            Self::NarrowFiles => "narrow-files",
+            Self::WidenFiles => "widen-files",
+            Self::NarrowNotes => "narrow-notes",
+            Self::WidenNotes => "widen-notes",
+            Self::WholeFile => "whole-file",
+            Self::WholeBase => "whole-base",
+            Self::ToggleNotes => "toggle-notes",
+            Self::Search => "search",
+            Self::NextMatch => "next-match",
+            Self::PreviousMatch => "previous-match",
+            Self::GoToDefinition => "go-to-definition",
+            Self::JumpBack => "jump-back",
+            Self::JumpForward => "jump-forward",
+            Self::DiffSettings => "diff-settings",
+            Self::SplitLeft => "split-left",
+            Self::SplitRight => "split-right",
         }
     }
 }

@@ -1,6 +1,7 @@
 //! `plannotator-tui rex last|open|terminal|find|review`: find the agent in a Rex block and open
-//! plannotator-tui beside it (a split) or over it (a popup), wired to send feedback back to
-//! the block. Either is an ordinary pane, so it keeps Rex's frame and theme. `foreground`,
+//! plannotator-tui in a tab of its own, beside the block (a split) or over it (a popup), wired
+//! to send feedback back to the block. Each is an ordinary pane, so it keeps Rex's frame and
+//! theme. `foreground`,
 //! `reported_host` and `argv` are pure; only `run` touches Rex.
 
 use std::path::{Path, PathBuf};
@@ -8,7 +9,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::agent::{AGENT_VAR, BLOCK_VAR, PID_VAR, SUBMIT_VAR};
+use super::agent::{AGENT_VAR, BLOCK_VAR, PI_SESSION_VAR, PID_VAR, SUBMIT_VAR};
 use super::command::Rex;
 use crate::config::RexPlacement;
 use crate::herdr::launch::known_host;
@@ -181,18 +182,79 @@ pub(crate) fn open(
     placement: RexPlacement,
 ) -> Result<()> {
     let exe = std::env::current_exe().context("finding the plannotator-tui binary")?;
-    let args = argv(&exe, block, fg, review, handoff)?;
+    let mut args = argv(&exe, block, fg, review, handoff)?;
+    if placement == RexPlacement::Tab {
+        returning_to(&mut args, block);
+    }
+    // The pane checks the session in the registry the launcher found it in.
+    let registry = crate::pi::root();
+    if let Some(session) = pi_session(fg, review, &registry) {
+        args.insert(1, format!("{PI_SESSION_VAR}={session}"));
+        args.insert(1, format!("{}={}", crate::pi::SESSIONS_DIR_VAR, registry.display()));
+    }
     let cwd = match review {
         Review::Code { repo, .. } => Some(repo.as_path()),
         _ => fg.cwd.as_deref(),
     };
-    super::place::open(rex, block, placement, cwd, &args)
+    super::place::open(rex, block, placement, cwd, &args, &tab_label(fg, review))
+}
+
+/// The Pi session a `last` review of a Pi shows, when `registry` lists a running one for its
+/// process. The pane checks Pi is still in it before sending.
+fn pi_session(fg: &Foreground, review: &Review, registry: &Path) -> Option<String> {
+    if fg.host != Some("pi") || !matches!(review, Review::Last { .. }) {
+        return None;
+    }
+    crate::pi::live_entry_for_pid(registry, fg.pid).map(|entry| entry.id)
+}
+
+/// The block a review in a tab of its own shows again when it ends: when a tab closes, Rex
+/// shows a neighbouring tab, which need not be the agent's.
+pub(crate) const RETURN_VAR: &str = "PLANNOTATOR_TUI_REX_RETURN";
+
+/// Have the pane `args` runs (`/usr/bin/env …`) show `block` again when the review ends.
+fn returning_to(args: &mut Vec<String>, block: &str) {
+    args.insert(1, format!("{RETURN_VAR}={block}"));
+}
+
+/// A tab's label: `Annotate · ` and the file or folder an `open` reviews, else the agent,
+/// else the block's folder.
+fn tab_label(fg: &Foreground, review: &Review) -> String {
+    let name = |path: &Path| path.file_name().map(|n| n.to_string_lossy().into_owned());
+    let what = match review {
+        Review::Open(path, _) => path.as_deref().or(fg.cwd.as_deref()).and_then(name),
+        Review::Code { repo, .. } => fg.host.map(str::to_owned).or_else(|| name(repo)),
+        _ => fg.host.map(str::to_owned).or_else(|| fg.cwd.as_deref().and_then(name)),
+    };
+    // Rex takes a window label of up to 128 characters.
+    what.map_or_else(
+        || "Annotate".to_owned(),
+        |what| format!("Annotate · {what}").chars().take(128).collect(),
+    )
 }
 
 #[cfg(test)]
 #[allow(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_last_review_of_a_running_registered_pi_is_pinned_to_its_session() {
+        let registry = std::env::temp_dir().join(format!("plannotator-tui-rex-pin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&registry);
+        crate::pi::write_test_entry(&registry, "session-1", 73139, true);
+        crate::pi::write_test_entry(&registry, "gone", 73140, false);
+        let pi = |pid| Foreground { pid, cwd: None, host: Some("pi") };
+        let last = Review::Last { newest: false };
+        assert_eq!(pi_session(&pi(73139), &last, &registry).as_deref(), Some("session-1"));
+        assert_eq!(pi_session(&pi(73140), &last, &registry), None, "a Pi that is gone pins nothing");
+        assert_eq!(pi_session(&pi(73141), &last, &registry), None, "no extension: no pin");
+        let open = Review::Open(Some(PathBuf::from("/p/plan.md")), None);
+        assert_eq!(pi_session(&pi(73139), &open, &registry), None, "a file review is not pinned");
+        let claude = Foreground { pid: 73139, cwd: None, host: Some("claude") };
+        assert_eq!(pi_session(&claude, &last, &registry), None);
+        std::fs::remove_dir_all(registry).ok();
+    }
 
     /// `com.superlogical.terminal.process` for a block running Claude Code, as Rex reports it.
     const CLAUDE: &str = r#"{"last_exit":null,"child":{"pid":59515,"name":"login"},"foreground":{"pid":60223,"name":"2.1.308","path":"/Users/me/.local/share/claude/versions/2.1.308","invoked_path":"/Users/me/.local/bin/claude","argv0":"claude","cwd":"/Users/me/project"}}"#;
@@ -354,5 +416,33 @@ mod tests {
             args,
             ["/usr/bin/env", "/bin/pt", "rex", "pane", "terminal", "--block", "block:b", "--lines", "80"]
         );
+    }
+
+    #[test]
+    fn a_review_in_a_tab_knows_the_block_to_show_again_when_it_ends() {
+        let review = Review::Open(Some(PathBuf::from("/Users/me/project/plan.md")), Some(Gate::default()));
+        let mut args =
+            argv(Path::new("/bin/pt"), "block:b", &parse(CLAUDE), &review, Handoff::Send).expect("argv");
+        returning_to(&mut args, "block:b");
+        assert_eq!(
+            args.get(..3),
+            Some(
+                &["/usr/bin/env", "PLANNOTATOR_TUI_REX_RETURN=block:b", "PLANNOTATOR_TUI_REX_BLOCK=block:b"]
+                    .map(String::from)[..]
+            )
+        );
+        assert_eq!(args.iter().rev().take(2).collect::<Vec<_>>(), ["--gate", "/Users/me/project/plan.md"]);
+    }
+
+    #[test]
+    fn a_tab_is_named_for_the_file_it_opens_else_the_agent_else_the_folder() {
+        let open = |path: Option<&str>| Review::Open(path.map(PathBuf::from), None);
+        assert_eq!(tab_label(&parse(CLAUDE), &open(Some("/Users/me/project/plan.md"))), "Annotate · plan.md");
+        assert_eq!(tab_label(&parse(CLAUDE), &open(None)), "Annotate · project");
+        assert_eq!(tab_label(&parse(CLAUDE), &Review::Last { newest: false }), "Annotate · claude");
+        let code = Review::Code { scope: "uncommitted".to_owned(), repo: PathBuf::from("/p/repo") };
+        assert_eq!(tab_label(&parse(CLAUDE), &code), "Annotate · claude");
+        assert_eq!(tab_label(&parse(SHELL), &code), "Annotate · repo");
+        assert_eq!(tab_label(&parse(SHELL), &Review::Terminal { lines: 80 }), "Annotate · me");
     }
 }

@@ -12,8 +12,8 @@ cargo build --release
 
 | Where | Keys |
 |---|---|
-| anywhere | `Tab` cycle focus (tree · document · rail) · `E` send feedback (clipboard) · `t` show/hide tree · `r` reload · `q` quit |
-| document | drag with the mouse, or `v` then `hjkl` / `w` `b` `e` / `0` `$` to select; `a`, `c` or `d` acts on it, `y` copies it, `Enter` opens the toolbar · `V` selects whole rows · `i` moves the cursor with those keys first, so `v` can start mid-block · `j`/`k` or click selects a block · `c` comments on the block · `a` 👍s it · `d` marks it for deletion · `x` clears the block's annotations · `X` clears every annotation on the document after a `y` · wide Markdown tables wrap by cell |
+| anywhere | `Tab` cycle focus (tree · document · rail) · `z` hide/show the notes rail · `E` send feedback (clipboard) · `t` show/hide tree · `r` reload · `q` quit |
+| document | drag with the mouse, or `v` then `hjkl` / `w` `b` `e` / `0` `$` to select; `a`, `c` or `d` acts on it, `y` copies it, `Enter` opens the toolbar · `V` selects whole rows · `i` moves the cursor with those keys first, so `v` can start mid-block · `j`/`k` or click selects a block · `c` comments on the block · `a` 👍s it · `d` marks it for deletion · `x` clears the block's annotations · `X` clears every annotation on the document after a `y` · `/` searches the open file as shown, `n`/`N` step through the matches, `Esc` clears them · wide Markdown tables wrap by cell |
 | selection toolbar | `a` 👍 looks good · `c` 💬 comment (opens a box at the selection) · `d` ✗ delete · `Esc` clears |
 | comment box | `Enter` save · `Shift+Enter`, `Alt+Enter` or `Ctrl+J` new line · `↑`/`↓` move by display row · `Ctrl+←`/`Ctrl+→`, `Alt+←`/`Alt+→` or `Alt+B`/`Alt+F` jump by word · `Ctrl+A`/`Ctrl+E` line start/end · `Ctrl+W`, `Alt+Backspace` or `Ctrl+Backspace` delete the previous word · `Alt+D` or `Ctrl+Delete` delete the next word · `Ctrl+U`/`Ctrl+K` delete to line start/end · `Esc` cancel, asking first if the text changed |
 | rail | `j`/`k` move · `e` / `Enter` edit body · `x` remove · `I` attach a local image by path · `D` remove the last image · click a bubble to focus it |
@@ -29,7 +29,9 @@ Selections and exports are copied to the terminal clipboard (OSC 52).
 Sent notes remain visible. File reviews send only new or edited notes by default;
 `R` explicitly includes the sent ones too. `F` archives only sent notes that have not
 changed since delivery. Archived notes survive restarts, and restoring them keeps their
-ids and delivery history. Failed sends keep the feedback pending. The header shows the
+ids and delivery history. Failed sends keep the feedback pending. The send button reads
+`Send 3 new ▸ <agent> (E)` with notes to send, `Sent ✓ ▸ <agent>` once they are sent, and
+`<agent> at a dialog · retry (E)` when the agent cannot take them. The header shows the
 send button and a `Review ▾ (m)` button; its menu lists the four actions with live counts,
 dims the ones with nothing to act on, and runs a row on `Enter`, a click, or the row's own
 key. The keys also work directly, without the menu.
@@ -55,7 +57,7 @@ plannotator-tui --export <file.md>                     # all active feedback to 
 plannotator-tui --bench <file.md>                      # parse / render / reflow timings
 plannotator-tui --blocks <file.md>                     # block index, kind, first row
 plannotator-tui --annotate <file.md> <quote> <text> [comment|looks_good|delete] [--occurrence N]
-plannotator-tui --annotate-block <file.md> <block> <text>
+plannotator-tui --annotate-block <file.md> <block> <text> [comment|looks_good|delete]
 plannotator-tui --snapshot <file|folder> [cols rows scroll] [select-quote]   # one frame as text + mark map
 plannotator-tui herdr terminal [--lines N] --print     # the focused Herdr pane's recent output, as the review document
 ```

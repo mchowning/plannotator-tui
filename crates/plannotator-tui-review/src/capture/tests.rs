@@ -266,3 +266,103 @@ fn notes_follow_their_lines_across_a_recapture() {
     let statuses: Vec<_> = moved.iter().map(CodeAnnotation::status).collect();
     assert_eq!(statuses, [Some(Status::StillThere), Some(Status::Outdated)]);
 }
+
+#[test]
+fn a_whole_change_note_resolves_without_reading_a_file_in_every_scope() {
+    let Some(t) = TestRepo::new("general") else { return };
+    t.write("src/lib.rs", "fn keep() {}\n");
+    t.commit_all("init");
+    t.write("src/lib.rs", "fn keep() {}\nfn more() {}\n");
+    t.git(&["add", "-A"]);
+    let repo = t.repo();
+    for scope in [Scope::Uncommitted, Scope::Staged] {
+        let capture = repo.capture(&scope).expect("captures");
+        let note = CodeAnnotation::general_comment("split it".into(), &capture.patch_key);
+        assert_eq!(capture.resolve_all(&[note]).expect("resolves"), [Resolution::StillThere], "{scope:?}");
+    }
+    let head = t.commit_all("more");
+    let capture = repo.capture(&Scope::Commit { sha: head }).expect("captures");
+    let note = CodeAnnotation::general_comment("split it".into(), "another patch");
+    assert_eq!(capture.resolve_all(&[note]).expect("resolves"), [Resolution::StillThere]);
+}
+
+/// An edit git can only catch by content: same size and mtime as the staged entry, in the
+/// second the index was written. Git compares content for such "racily clean" entries only
+/// when the index file is no newer than them, so the copy must keep the index's mtime.
+#[test]
+fn an_edit_in_the_second_the_index_was_written_still_shows() {
+    let Some(t) = TestRepo::new("racy") else { return };
+    // Only mtime and size then tell git whether a file changed: no ctime, no nanoseconds.
+    t.git(&["config", "core.trustctime", "false"]);
+    t.git(&["config", "core.checkStat", "minimal"]);
+    let second = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    let set_mtime = |path: &Path| {
+        let file = std::fs::File::options().write(true).open(path).expect("open");
+        file.set_modified(second).expect("set mtime");
+    };
+    let lib = t.dir.join("lib.rs");
+    t.write("lib.rs", "fn old() {}\n");
+    set_mtime(&lib);
+    t.commit_all("init");
+    set_mtime(&t.dir.join(".git").join("index"));
+    t.write("lib.rs", "fn new() {}\n");
+    set_mtime(&lib);
+
+    let capture = t.repo().capture(&Scope::Uncommitted).expect("captures");
+    assert!(capture.file("lib.rs").is_some(), "the edit is in the diff: {:?}", capture.files);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_index_still_captures() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Some(t) = TestRepo::new("readonly") else { return };
+    t.write("lib.rs", "fn old() {}\n");
+    t.commit_all("init");
+    t.write("lib.rs", "fn new() {}\n");
+    let index = t.dir.join(".git").join("index");
+    std::fs::set_permissions(&index, std::fs::Permissions::from_mode(0o444)).expect("chmod");
+    let capture = t.repo().capture(&Scope::Uncommitted).expect("captures");
+    assert!(capture.file("lib.rs").is_some());
+}
+
+#[test]
+fn a_whole_file_is_read_from_either_side_with_its_limits() {
+    let Some(t) = TestRepo::new("whole") else { return };
+    t.write("kept.txt", "one\ntwo\n");
+    t.write("gone.txt", "bye\n");
+    t.write("bin.dat", "a\0b");
+    t.commit_all("init");
+    t.write("kept.txt", "one\n2\n");
+    t.write("new.txt", "hello\n");
+    std::fs::remove_file(t.dir.join("gone.txt")).expect("delete");
+    t.write("big.txt", &"x".repeat(usize::try_from(MAX_WHOLE_FILE_BYTES).expect("fits") + 1));
+    let capture = t.repo().capture(&Scope::Uncommitted).expect("captures");
+    assert_eq!(capture.read_whole(Side::New, "kept.txt").expect("reads"), WholeFile::Text("one\n2\n".into()));
+    assert_eq!(
+        capture.read_whole(Side::Old, "kept.txt").expect("reads"),
+        WholeFile::Text("one\ntwo\n".into())
+    );
+    assert_eq!(
+        capture.read_whole(Side::Old, "new.txt").expect("reads"),
+        WholeFile::Missing,
+        "added: no base"
+    );
+    assert_eq!(capture.read_whole(Side::New, "gone.txt").expect("reads"), WholeFile::Missing, "deleted");
+    assert_eq!(capture.read_whole(Side::Old, "bin.dat").expect("reads"), WholeFile::Binary);
+    assert_eq!(
+        capture.read_whole(Side::New, "big.txt").expect("reads"),
+        WholeFile::TooLarge { bytes: MAX_WHOLE_FILE_BYTES + 1 }
+    );
+    assert_eq!(capture.read_whole(Side::Old, "").expect("a tree is no file"), WholeFile::Missing);
+    // The same from commits, as a pull request (or a bare cache repository) reads them.
+    t.git(&["add", "-A"]);
+    let head = t.commit_all("change");
+    let commit = t.repo().capture(&Scope::Commit { sha: head }).expect("captures");
+    assert_eq!(commit.read_whole(Side::New, "kept.txt").expect("reads"), WholeFile::Text("one\n2\n".into()));
+    assert_eq!(
+        commit.read_whole(Side::New, "big.txt").expect("reads"),
+        WholeFile::TooLarge { bytes: MAX_WHOLE_FILE_BYTES + 1 }
+    );
+    assert_eq!(commit.read_whole(Side::New, "gone.txt").expect("reads"), WholeFile::Missing);
+}

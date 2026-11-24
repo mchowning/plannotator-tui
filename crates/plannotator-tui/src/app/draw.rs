@@ -14,6 +14,7 @@ use super::{App, Focus, GUTTER, Geometry, Mode, TOOLBAR};
 use crate::gate::Gate;
 use crate::keys::Action;
 use crate::theme::palette;
+use crate::ui::chips::chips;
 use crate::ui::compose;
 
 const RAIL_WIDTH: u16 = 36;
@@ -59,26 +60,29 @@ impl App {
 
         let show_tree = self.tree_shown(area.width) || (self.tree.is_some() && self.focus == Focus::Tree);
         let tree_width = if show_tree { TREE_WIDTH } else { 0 };
+        // A hidden rail gives its columns to the text, which reflows below as on a resize.
+        let rail_fits = area.width.saturating_sub(tree_width) >= RAIL_MIN_TOTAL_WIDTH;
         let panel_open = matches!(self.mode, Mode::Thread(_));
         let rail_width = if panel_open {
             area.width * super::thread_view::PANEL_PERCENT / 100
-        } else if area.width.saturating_sub(tree_width) >= RAIL_MIN_TOTAL_WIDTH {
+        } else if self.rail_shown() && rail_fits {
             (area.width * 3 / 10).clamp(RAIL_MIN_WIDTH, RAIL_WIDTH)
         } else {
             0
         };
-        // `[ui] doc_width` caps the text; the columns it leaves sit between it and the rail.
-        // Only a cap that binds changes the split, so an unset or roomy cap lays out as before.
+        // `[ui] doc_width` is the reading column: text wraps to it, and it sits centred in the
+        // columns the tree and the rail leave. Only a cap that binds moves anything.
         let gap = u16::from(rail_width > 0);
         let room = body.width.saturating_sub(tree_width + GUTTER + gap + rail_width);
         let cap = self.ui.doc_width.max(20);
-        let (text, spare) = if self.ui.doc_width > 0 && room > cap {
-            (Constraint::Length(cap), Constraint::Min(gap))
+        let (margin, text, spare) = if self.ui.doc_width > 0 && room > cap {
+            ((room - cap) / 2, Constraint::Length(cap), Constraint::Min(gap))
         } else {
-            (Constraint::Min(20), Constraint::Length(gap))
+            (0, Constraint::Min(20), Constraint::Length(gap))
         };
-        let [tree, gutter, doc, _gap, rail] = Layout::horizontal([
+        let [tree, _margin, gutter, doc, _spare, rail] = Layout::horizontal([
             Constraint::Length(tree_width),
+            Constraint::Length(margin),
             Constraint::Length(GUTTER),
             text,
             spare,
@@ -86,7 +90,15 @@ impl App {
         ])
         .areas(body);
         let old_height = self.geometry.doc.height;
-        self.geometry = Geometry { tree, doc, ..Geometry::default() };
+        self.geometry = Geometry {
+            screen: frame.area(),
+            tree,
+            doc,
+            width: area.width,
+            column_room: room,
+            ..Geometry::default()
+        };
+        self.settle_layout_for_view();
 
         // A layout is at least one column wide, so an empty pane must not count as a resize.
         let layout_width = usize::from(doc.width).max(1);
@@ -216,14 +228,17 @@ impl App {
         let text_selection_active = self.selection.is_some();
         let doc_focused = self.focus == Focus::Document;
         let selected_rows = self.selected_rows();
-        let matches = self.search_highlights(self.scroll..self.scroll + usize::from(doc.height));
         let buf = frame.buffer_mut();
 
         for y in 0..doc.height {
             let row_index = self.scroll + usize::from(y);
-            let Some(row) = self.open.layout.row(row_index) else { continue };
+            let (Some(row), Some(line)) =
+                (self.open.layout.row(row_index), self.open.layout.drawn_line(row_index))
+            else {
+                continue;
+            };
             let screen_y = doc.y + y;
-            buf.set_line(doc.x, screen_y, &row.line, doc.width);
+            buf.set_line(doc.x, screen_y, &line, doc.width);
 
             if selected_rows.contains(&row_index)
                 && !text_selection_active
@@ -256,10 +271,16 @@ impl App {
                 buf.set_style(Rect { x: doc.x + col as u16, y: screen_y, width: 1, height: 1 }, style);
             }
 
-            for (col, cell) in row.cells.iter().enumerate().take(usize::from(doc.width)) {
-                if cell.is_some_and(|offset| matches.contains(&offset)) {
-                    let rect = Rect { x: doc.x + col as u16, y: screen_y, width: 1, height: 1 };
-                    buf.set_style(rect, Style::new().bg(palette().search_bg));
+            // Search matches paint over the annotation tints, in a colour of their own, and
+            // under the selection and the cursor.
+            if let Some(styles) = self.search_styles(&row.cells) {
+                for (col, style) in styles.iter().enumerate().take(usize::from(doc.width)) {
+                    if let Some(style) = style {
+                        buf.set_style(
+                            Rect { x: doc.x + col as u16, y: screen_y, width: 1, height: 1 },
+                            *style,
+                        );
+                    }
                 }
             }
 
@@ -338,7 +359,7 @@ impl App {
         let mut spans = [0..0, 0..0, 0..0];
         for ((label, item), span) in labels.iter().zip(TOOLBAR.iter()).zip(spans.iter_mut()) {
             let w = label.width() as u16;
-            let style = Style::new().fg(accent(item.3)).bg(palette().toolbar_bg).bold();
+            let style = Style::new().fg(chips().toolbar(item.3)).bg(palette().toolbar_bg).bold();
             buf.set_span(x, rect.y, &Span::styled(label.as_str(), style), w);
             *span = x..x + w;
             x += w;
@@ -432,6 +453,10 @@ impl App {
             frame.render_widget(Paragraph::new(Line::from(Span::raw(question).bold())), area);
             return;
         }
+        if self.mode == Mode::Search {
+            self.draw_search_prompt(frame, area);
+            return;
+        }
         if self.mode == Mode::ConfirmClearAll {
             let answers = [(Action::Yes, "clear"), (Action::No, "cancel")]
                 .into_iter()
@@ -441,12 +466,6 @@ impl App {
             let question =
                 format!(" clear all {} annotation(s) on current document? {answers}", self.open.store.len());
             frame.render_widget(Paragraph::new(Line::from(Span::raw(question).bold())), area);
-            return;
-        }
-        if self.mode == Mode::Search {
-            let prompt = format!("/{}", self.search.typed);
-            frame.set_cursor_position((area.x + prompt.width() as u16, area.y));
-            frame.render_widget(Paragraph::new(prompt), area);
             return;
         }
         if let Mode::ConfirmRemove(removal) = &self.mode {
@@ -509,6 +528,7 @@ impl App {
         // The status leads: it is the transient half of the line, and the name and counters
         // it pushes right are on screen for the whole session anyway.
         let mut parts: Vec<String> = self.status.iter().cloned().collect();
+        parts.extend(self.search_label());
         parts.extend([
             self.open.source.name.clone(),
             format!(
@@ -521,10 +541,16 @@ impl App {
                     let chars = self.open.doc.source.get(p.range.clone()).map_or(0, |s| s.chars().count());
                     format!("selected {chars} chars")
                 }
+                None if self.open.doc.blocks.is_empty() => "empty document".to_owned(),
                 None => self.position_status(),
             },
         ]);
-        if viewport_width < RAIL_MIN_TOTAL_WIDTH {
+        if self.notes_rail.closed() {
+            parts.push(match self.keys.hint(Action::ToggleNotes) {
+                key if key.is_empty() => "notes hidden".to_owned(),
+                key => format!("notes hidden: {key} shows them"),
+            });
+        } else if self.rail_shown() && viewport_width < RAIL_MIN_TOTAL_WIDTH {
             parts.push("rail hidden: widen to ≥80 cols".into());
         }
         let text = format!(" {}", parts.join(" · "));
@@ -579,6 +605,19 @@ impl App {
             .collect::<Vec<_>>()
             .join("/");
         let marks = bare(marks).map(|keys| format!("{keys} mark"));
+        // While a search is shown its steps lead, and its Esc clears it; `/` starts one
+        // otherwise.
+        let search_steps = self.has_search().then(|| {
+            let keys = [Action::NextMatch, Action::PreviousMatch]
+                .map(|action| self.keys.hint(action))
+                .into_iter()
+                .filter(|hint| !hint.is_empty())
+                .collect::<Vec<_>>()
+                .join("/");
+            bare(keys).map(|keys| format!("{keys} match"))
+        });
+        let search_steps = search_steps.flatten();
+        let clear_search = self.has_search().then(|| key(Action::Back, "clear search")).flatten();
         let help: Vec<Option<String>> = match self.focus {
             _ if matches!(self.mode, Mode::Thread(_)) => {
                 return ["enter reply", "ctrl-n note", "ctrl-t retry", "pgup/pgdn scroll"]
@@ -608,6 +647,7 @@ impl App {
                 key(Action::Remove, "remove"),
                 key(Action::AttachImage, "image"),
                 remove_image,
+                key(Action::ToggleNotes, "hide"),
                 tab,
             ]
             .into_iter()
@@ -623,6 +663,8 @@ impl App {
             .chain(quit)
             .collect(),
             Focus::Document => [
+                search_steps,
+                clear_search,
                 key(Action::MoveCursor, "move"),
                 key(Action::Visual, "select"),
                 key(Action::Comment, "comment"),
@@ -631,6 +673,7 @@ impl App {
                 remove_image,
                 key(Action::Send, "send"),
                 approve,
+                (!self.has_search()).then(|| key(Action::Search, "search")).flatten(),
                 tab,
             ]
             .into_iter()

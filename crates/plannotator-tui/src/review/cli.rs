@@ -1,5 +1,5 @@
-//! `plannotator-tui review [--staged | --base REF | --commit SHA] [DIR]`, and the event
-//! loop that hosts the diff viewer.
+//! `plannotator-tui review [--staged | --base REF | --commit SHA | PR] [DIR]`, and the event
+//! loop that hosts the diff viewer. `PR` is a GitHub PR link, `N` or `#N` (also `--pr PR`).
 //!
 //! The viewer works on its own threads and says so on a wake channel; keys arrive on a
 //! reader thread that pokes the same channel. The loop waits on it, with a 100 ms tick so
@@ -11,7 +11,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use plannotator_tui_review::Request;
+use plannotator_tui_review::{PrSpec, Request};
 use ratatui::crossterm::event::{self, Event};
 
 use super::Screen;
@@ -32,7 +32,7 @@ impl ReviewArgs {
         let mut dir = None;
         let mut rest = args.iter();
         let set = |next: Request, request: &mut Option<Request>| {
-            anyhow::ensure!(request.is_none(), "pick one of --staged, --base and --commit");
+            anyhow::ensure!(request.is_none(), "pick one of --staged, --base, --commit and a pull request");
             *request = Some(next);
             Ok(())
         };
@@ -48,7 +48,23 @@ impl ReviewArgs {
                         rest.next().filter(|v| !v.starts_with("--")).context("--commit needs a commit")?;
                     set(Request::Commit { rev: rev.clone() }, &mut request)?;
                 }
+                "--pr" => {
+                    let pr = rest
+                        .next()
+                        .filter(|v| !v.starts_with("--"))
+                        .context("--pr needs a PR link or number")?;
+                    anyhow::ensure!(
+                        PrSpec::parse(pr).is_some(),
+                        "--pr takes a PR link (https://github.com/OWNER/REPO/pull/N), N or #N, not {pr:?}"
+                    );
+                    set(Request::PullRequest { pr: pr.clone() }, &mut request)?;
+                }
                 flag if flag.starts_with("--") => anyhow::bail!("unknown flag {flag}\n{}", crate::cli::USAGE),
+                // A PR link, `#N` or a bare number is a pull request; a folder named only by
+                // digits is `./123`.
+                pr if PrSpec::parse(pr).is_some() => {
+                    set(Request::PullRequest { pr: pr.to_owned() }, &mut request)?;
+                }
                 path if dir.is_none() => dir = Some(PathBuf::from(path)),
                 extra => anyhow::bail!("unexpected argument {extra:?}\n{}", crate::cli::USAGE),
             }
@@ -78,10 +94,20 @@ pub(super) fn open(args: ReviewArgs) -> Result<()> {
     let data_dir = crate::workspace_paths::data_dir();
     crate::cli::with_terminal(|terminal, session| {
         let (wake, ready) = mpsc::sync_channel(1);
-        let mut screen = Screen::open(repo, capture, &data_dir, crate::cli::delivery(true), wake.clone())?;
+        // The diff draws as `[review]` says, with the choices remembered from the last review
+        // over it; the review remembers its own in the data folder.
+        let remembered = super::settings::state::path(&data_dir);
+        let settings = super::settings::Settings::load(session.config.review, Some(remembered));
+        let mut screen =
+            Screen::open_with(repo, capture, &data_dir, crate::cli::delivery(true), wake.clone(), settings)?;
+        screen.start_notes_rail(session.config.ui.notes_rail);
         screen.set_keys(session.config.keys, session.shift_enter);
         screen.enable_clipboard();
+        screen.set_copy_on_select(session.config.ui.copy_on_select);
         screen.start_pi_link();
+        if let Some(notice) = session.config_notice {
+            screen.add_notice(notice);
+        }
         let events = read_events(wake)?;
         let result = event_loop(terminal, &mut screen, &ready, &events);
         // Join the viewer's workers either way, and report their failure only when the
@@ -140,7 +166,9 @@ fn event_loop(
         if handled {
             dirty = true;
         } else {
-            let _ = ready.recv_timeout(TICK);
+            // A drag held past the diff's edge scrolls on the tick.
+            let wait = if screen.held_at_edge() { crate::ui::drag::STEP } else { TICK };
+            let _ = ready.recv_timeout(wait);
         }
     }
     Ok(())
@@ -168,6 +196,21 @@ mod tests {
             Request::Commit { rev: "HEAD~1".into() }
         );
         assert!(parse(&["--staged", "--commit", "HEAD"]).is_err());
+        let link = "https://github.com/o/r/pull/12";
+        for (args, pr, dir) in [
+            (vec!["12"], "12", None),
+            (vec!["#12", "app"], "#12", Some("app")),
+            (vec!["app", link], link, Some("app")),
+            (vec!["--pr", "12"], "12", None),
+        ] {
+            let parsed = parse(&args).expect("a PR");
+            assert_eq!(parsed.request, Request::PullRequest { pr: pr.into() });
+            assert_eq!(parsed.dir, dir.map(PathBuf::from));
+        }
+        assert_eq!(parse(&["./12"]).expect("a folder").dir, Some(PathBuf::from("./12")));
+        assert!(parse(&["12", "--staged"]).is_err());
+        assert!(parse(&["--pr", "main"]).is_err());
+        assert!(parse(&["12", "13"]).is_err());
         assert!(parse(&["--base"]).is_err());
         assert!(parse(&["--wat"]).is_err());
     }

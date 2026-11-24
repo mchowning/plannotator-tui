@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use plannotator_tui_schema::{DocumentSource, Kind};
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
+    EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 
@@ -34,23 +35,23 @@ pub(crate) const USAGE: &str = "usage:
   plannotator-tui --bench <file.md>
   plannotator-tui --blocks <file.md>
   plannotator-tui --annotate <file.md> <quote> <text> [comment|looks_good|delete] [--occurrence N]
-  plannotator-tui --annotate-block <file.md> <block> <text>
+  plannotator-tui --annotate-block <file.md> <block> <text> [comment|looks_good|delete]
   plannotator-tui --snapshot <file.md> [cols rows scroll] [select-quote] [menu]
-  plannotator-tui review [--staged | --base REF | --commit SHA] [DIR]
+  plannotator-tui review [--staged | --base REF | --commit SHA | PR] [DIR]
   plannotator-tui config [--json]
   plannotator-tui --version
   plannotator-tui herdr open [file.md | folder] [--placement overlay|split|popup] [--deliver-to <pane>]
                              [--gate] [--result-file <path>]
   plannotator-tui herdr last [--placement P] [--deliver-to <pane>] [--newest]
   plannotator-tui herdr terminal [--lines N] [--placement P] [--deliver-to <pane>] [--print]
-  plannotator-tui herdr review [--staged | --base REF | --commit SHA] [--placement P] [--deliver-to <pane>]
+  plannotator-tui herdr review [--staged | --base REF | --commit SHA | PR] [--placement P] [--deliver-to <pane>]
   plannotator-tui herdr pane
   plannotator-tui rex open [file.md | folder] [--block <id>] [--session <id>] [--paste]
-                           [--placement split|popup] [--gate] [--result-file <path>]
+                           [--placement split|popup|tab] [--gate] [--result-file <path>]
   plannotator-tui rex last [--block <id>] [--session <id>] [--newest] [--paste] [--placement P]
   plannotator-tui rex terminal [--block <id>] [--session <id>] [--lines N] [--paste] [--placement P] [--print]
   plannotator-tui rex find [--block <id>] [--session <id>] [--lines N] [--paste] [--placement P]
-  plannotator-tui rex review [--staged | --base REF | --commit SHA] [--block <id>] [--session <id>] [--paste]
+  plannotator-tui rex review [--staged | --base REF | --commit SHA | PR] [--block <id>] [--session <id>] [--paste]
                              [--placement P]
   plannotator-tui rex install [--dry-run | --print]
   plannotator-tui rex pane (open <path> [--gate [--result-file <path>]] | last <last args>
@@ -61,7 +62,7 @@ pub(crate) const USAGE: &str = "usage:
   plannotator-tui hc open [file.md | folder] [--terminal <t>] [--placement overlay|split|popup]
                           [--gate] [--result-file <path>]
   plannotator-tui hc last [--terminal <t>] [--placement P] [--newest] [--session <transcript>]
-  plannotator-tui hc review [--staged | --base REF | --commit SHA] [--terminal <t>] [--placement P]
+  plannotator-tui hc review [--staged | --base REF | --commit SHA | PR] [--terminal <t>] [--placement P]
   plannotator-tui hc pane (open <path> [--gate [--result-file <path>]] | last <last args> | review <scope> <repo>)
   plannotator-tui last [--host claude|codex|pi|omp|copilot|droid|hermes|opencode|cmd|agy] [--pid N] [--session <transcript>]
                        [--session-id <id>] [--stdin] [--print] [--pick N] [--newest]
@@ -72,9 +73,14 @@ pub(crate) const USAGE: &str = "usage:
   plannotator-tui thread handoff <file.md>
   plannotator-tui thread handoff-ack <file.md> <handoff-id>";
 
-/// Width the document gets when nothing else is known: gutter + rail + gap subtracted.
-fn doc_width(cols: u16) -> usize {
-    usize::from(cols.saturating_sub(2 + 1 + 36).max(20))
+/// Width the document gets when nothing else is known: the gutter subtracted, and the rail
+/// and its gap when `[ui] notes_rail` always shows it, then held to the reading column
+/// (`[ui] doc_width`; zero for none), so the first frame finds the text already wrapped to it.
+fn doc_width(cols: u16, ui: &crate::config::UiConfig) -> usize {
+    let rail = if ui.notes_rail == crate::notes_rail::RailStart::Shown { 1 + 36 } else { 0 };
+    let room = cols.saturating_sub(2 + rail).max(20);
+    let cap = ui.doc_width;
+    usize::from(if cap > 0 { room.min(cap.max(20)) } else { room })
 }
 
 fn open_file(path: &PathBuf) -> Result<DocumentSource> {
@@ -149,23 +155,29 @@ fn open_review(path: &PathBuf, width: usize, delivery: Box<dyn Delivery>) -> Res
     }
 }
 
-fn parse_kind(s: Option<&str>) -> Kind {
-    match s {
-        Some("looks_good" | "approve") => Kind::LooksGood,
-        Some("delete") => Kind::Delete,
-        _ => Kind::Comment,
+/// The type word of `--annotate` and `--annotate-block`. `approve` is an older spelling of
+/// `looks_good`, kept for callers that still pass it. Any other word is refused: a typo that
+/// quietly became a comment would save the wrong kind of note.
+fn parse_kind(word: &str) -> Result<Kind> {
+    match word {
+        "comment" => Ok(Kind::Comment),
+        "looks_good" | "approve" => Ok(Kind::LooksGood),
+        "delete" => Ok(Kind::Delete),
+        other => anyhow::bail!("unknown type {other:?}: use comment, looks_good or delete\n{USAGE}"),
     }
 }
 
 /// What follows `--annotate <file> <quote> <text>`: an optional kind and `--occurrence N`
-/// (1-based; the first occurrence when absent), in either order.
-fn annotate_options(rest: &[String]) -> Result<(Kind, usize)> {
+/// (1-based; the first occurrence when absent), in either order. `--annotate-block` reads
+/// its kind the same way; a block is one place, so `occurrences` is false there and
+/// `--occurrence` is an unknown flag.
+fn annotate_options(rest: &[String], occurrences: bool) -> Result<(Kind, usize)> {
     let mut kind = None;
     let mut occurrence = 1;
     let mut items = rest.iter().map(String::as_str);
     while let Some(item) = items.next() {
         match item {
-            "--occurrence" => {
+            "--occurrence" if occurrences => {
                 occurrence = items
                     .next()
                     .and_then(|n| n.parse::<usize>().ok())
@@ -173,7 +185,7 @@ fn annotate_options(rest: &[String]) -> Result<(Kind, usize)> {
                     .context("--occurrence takes a number from 1")?;
             }
             flag if flag.starts_with("--") => anyhow::bail!("unknown flag {flag}\n{USAGE}"),
-            other if kind.is_none() => kind = Some(parse_kind(Some(other))),
+            other if kind.is_none() => kind = Some(parse_kind(other)?),
             other => anyhow::bail!("unexpected argument {other:?}\n{USAGE}"),
         }
     }
@@ -216,7 +228,7 @@ fn tool(args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("--blocks") => {
-            let app = open_app(&path(1)?, 100, false)?;
+            let mut app = open_app(&path(1)?, 100, false)?;
             for line in app.describe_blocks() {
                 println!("{line}");
             }
@@ -226,14 +238,15 @@ fn tool(args: &[String]) -> Result<()> {
             let mut app = open_app(&path(1)?, 100, false)?;
             let quote = arg(2).context(USAGE)?;
             let body = arg(3).context(USAGE)?.to_owned();
-            let (kind, occurrence) = annotate_options(args.get(4..).unwrap_or_default())?;
+            let (kind, occurrence) = annotate_options(args.get(4..).unwrap_or_default(), true)?;
             app.add_quote_annotation_at(quote, occurrence, kind, body)
         }
         Some("--annotate-block") => {
             let mut app = open_app(&path(1)?, 100, false)?;
             let block: usize = arg(2).and_then(|s| s.parse().ok()).context(USAGE)?;
             let body = arg(3).context(USAGE)?.to_owned();
-            app.add_block_annotation(block, Kind::Comment, body)
+            let (kind, _) = annotate_options(args.get(4..).unwrap_or_default(), false)?;
+            app.add_block_annotation(block, kind, body)
         }
         Some("--snapshot") => {
             let cols: u16 = arg(2).and_then(|s| s.parse().ok()).unwrap_or(140);
@@ -265,7 +278,7 @@ fn tool(args: &[String]) -> Result<()> {
     }
 }
 
-/// `plannotator-tui review [--staged | --base REF | --commit SHA] [DIR]`: a git diff, with notes
+/// `plannotator-tui review [--staged | --base REF | --commit SHA | PR] [DIR]`: a git diff, with notes
 /// for the agent (`src/review/`).
 fn code_review(args: &[String]) -> Result<()> {
     #[cfg(unix)]
@@ -593,12 +606,16 @@ pub(crate) fn run_ui(build: impl FnOnce(usize) -> Result<App>) -> Result<()> {
 /// `run_ui`, returning how a gated review ended; `None` for an ordinary one.
 fn run_review(build: impl FnOnce(usize) -> Result<App>) -> Result<Option<Decision>> {
     with_terminal(|terminal, session| {
-        let width = doc_width(terminal.size().map_or(120, |s| s.width));
+        let width = doc_width(terminal.size().map_or(120, |s| s.width), &session.config.ui);
         let mut app = build(width)?;
         app.shift_enter = session.shift_enter;
         app.keys = session.config.keys;
         app.ui = session.config.ui;
+        app.start_notes_rail();
         app.editor = crate::editor::from_env(|key| std::env::var(key).ok());
+        if let Some(notice) = session.config_notice {
+            app.add_notice(notice);
+        }
         event_loop(terminal, app)
     })
 }
@@ -606,6 +623,9 @@ fn run_review(build: impl FnOnce(usize) -> Result<App>) -> Result<Option<Decisio
 /// What a screen learns while the terminal is being taken over.
 pub(crate) struct Session {
     pub(crate) config: Config,
+    /// The config file could not be loaded and the defaults are in force: the line that
+    /// says so, for the screen's footer.
+    pub(crate) config_notice: Option<String>,
     /// Whether the terminal reports Shift+Enter distinctly (kitty keyboard protocol).
     pub(crate) shift_enter: bool,
 }
@@ -619,8 +639,8 @@ pub(crate) fn with_terminal<T>(
     // Settle the palette before the screen is ours: the background-colour query talks to
     // the terminal directly, and it must not race the alternate screen or the event loop.
     // A config that fails to parse never kept the plain TUI from starting; it still does
-    // not. `plannotator-tui config` is where the error is reported.
-    let config = Config::load().unwrap_or_default();
+    // not, but the screen says so in its footer. `plannotator-tui config` reports it too.
+    let (config, config_notice) = Config::load_for_screen(&Config::path());
     crate::theme::install(
         crate::theme::resolve(|key| std::env::var(key).ok(), config.ui.theme, crate::theme::detect)?,
         &config.colors,
@@ -628,13 +648,25 @@ pub(crate) fn with_terminal<T>(
     let mut terminal = ratatui::init();
     #[cfg(unix)]
     crate::hangup::watch();
+    // ratatui's hook leaves the alternate screen and raw mode on a panic. The modes this app
+    // turns on go first, or the shell is left with mouse, focus and paste reports; the hook
+    // is in place before any of them is on. Whether the keyboard flags were pushed is only
+    // known once the terminal answers below.
+    let pushed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flags = std::sync::Arc::clone(&pushed);
+    std::panic::set_hook(release_first(
+        move || release_input(flags.load(std::sync::atomic::Ordering::Acquire)),
+        std::panic::take_hook(),
+    ));
+    crate::layout::keep_hook_off_layout_threads();
     execute!(stdout(), EnableMouseCapture)?;
     // Shift+Enter is only distinguishable from Enter where the kitty keyboard protocol
     // holds end to end (terminal, and any multiplexer in between). Ask for it; the flag
     // gates the compose box's hint so it never advertises a key that cannot arrive.
     let shift_enter = ratatui::crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    pushed.store(shift_enter, std::sync::atomic::Ordering::Release);
     claim_input(shift_enter);
-    let result = run(&mut terminal, Session { config, shift_enter });
+    let result = run(&mut terminal, Session { config, config_notice, shift_enter });
     release_input(shift_enter);
     ratatui::restore();
     result
@@ -643,7 +675,9 @@ pub(crate) fn with_terminal<T>(
 /// Bracketed paste and, where the terminal has it, the kitty keyboard protocol. Mouse
 /// capture is the caller's: the first claim turns it on before the keyboard query.
 fn claim_input(shift_enter: bool) {
-    let _ = execute!(stdout(), EnableBracketedPaste);
+    // Focus changes tell the code review the pointer left, so a drag whose release went
+    // elsewhere ends; the document screen ignores them.
+    let _ = execute!(stdout(), EnableBracketedPaste, EnableFocusChange);
     if shift_enter {
         let _ = execute!(
             stdout(),
@@ -657,8 +691,18 @@ fn release_input(shift_enter: bool) {
     if shift_enter {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
-    let _ = execute!(stdout(), DisableBracketedPaste);
+    let _ = execute!(stdout(), DisableFocusChange, DisableBracketedPaste);
     let _ = execute!(stdout(), DisableMouseCapture);
+}
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync + 'static>;
+
+/// A panic hook that runs `release` and then `previous`.
+fn release_first(release: impl Fn() + Send + Sync + 'static, previous: PanicHook) -> PanicHook {
+    Box::new(move |info| {
+        release();
+        previous(info);
+    })
 }
 
 /// Give the terminal to the editor until it exits, then take the screen back. The outer
@@ -696,17 +740,22 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> Result<O
             app.editor_returned(&request, outcome);
             dirty = true;
         }
-        dirty |= app.poll_file_search();
-        dirty |= app.poll_disk();
-        dirty |= app.poll_pi();
+        dirty |= app.poll_background();
         if dirty {
             let started = Instant::now();
             terminal.draw(|frame| app.draw(frame))?;
             app.record_frame(started.elapsed().as_secs_f64() * 1000.0);
             dirty = false;
         }
-        let wait_ms = if app.file_search_scanning() { 25 } else { 250 };
-        if event::poll(Duration::from_millis(wait_ms))? {
+        // A selection held past the text's edge scrolls on the tick.
+        let wait = if app.background_pending() {
+            Duration::from_millis(25)
+        } else if app.held_at_edge() {
+            crate::ui::drag::STEP
+        } else {
+            Duration::from_millis(250)
+        };
+        if event::poll(wait)? {
             app.handle_event(&event::read()?)?;
             dirty = true;
             // Coalesce bursts (wheel, drag) into one redraw.
@@ -721,13 +770,20 @@ fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> Result<O
     Ok(app.take_decision())
 }
 
-/// Headless timing of the expensive paths: parse, per-block render + align, and reflow.
+/// Headless timing of the expensive paths: parse, per-block render + align, reflow, and search.
 fn bench(path: &PathBuf) -> Result<()> {
     let source = open_file(path)?;
     let bytes = source.content.len();
     let t = Instant::now();
     let doc = Document::parse(source.content);
     let parse_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+    let t = Instant::now();
+    let mut lazy = DocLayout::start(&doc, 100);
+    let start_ms = t.elapsed().as_secs_f64() * 1000.0;
+    let (first_blocks, first_rows) = (lazy.blocks.len(), lazy.total_rows);
+    lazy.finish();
+    let finish_ms = t.elapsed().as_secs_f64() * 1000.0;
 
     let t = Instant::now();
     let mut layout = DocLayout::build(&doc, 100);
@@ -746,15 +802,32 @@ fn bench(path: &PathBuf) -> Result<()> {
     let hits = (0..layout.total_rows).step_by(7).filter(|&row| layout.block_at_row(row).is_some()).count();
     let lookup_us = t.elapsed().as_secs_f64() * 1e6 / (layout.total_rows / 7).max(1) as f64;
 
+    let t = Instant::now();
+    let index = crate::doc_search::Index::of(&layout);
+    let index_ms = t.elapsed().as_secs_f64() * 1000.0;
+    // What each keystroke of a typed query costs: one search of the whole text.
+    let searches: Vec<String> = ["e", "th", "the", "plugin", "Plugin", "no such text anywhere"]
+        .into_iter()
+        .map(|query| {
+            let t = Instant::now();
+            let found = index.find(query).len();
+            format!("{query:?} {found}→{:.1}ms", t.elapsed().as_secs_f64() * 1000.0)
+        })
+        .collect();
+
     let cells: usize = layout.blocks.iter().flat_map(|b| b.rows.iter()).map(|r| r.cells.len()).sum();
     let mapped: usize =
         layout.blocks.iter().flat_map(|b| b.rows.iter()).flat_map(|r| r.cells.iter()).flatten().count();
 
     println!("{}: {bytes} bytes, {} blocks", path.display(), doc.blocks.len());
     println!("parse+split          {parse_ms:8.1} ms");
+    println!("first screens        {start_ms:8.1} ms  ({first_blocks} blocks, {first_rows} rows)");
+    println!("  rest in background {finish_ms:8.1} ms  (until every block is laid out)");
     println!("render+align+wrap    {build_ms:8.1} ms  ({} rows)", layout.total_rows);
     println!("reflow               {}", reflow.join("  "));
     println!("row lookup           {lookup_us:8.3} µs avg ({hits} hits)");
+    println!("search index         {index_ms:8.1} ms");
+    println!("search               {}", searches.join("  "));
     println!("cells mapped         {mapped}/{cells} ({:.1}%)", mapped as f64 * 100.0 / cells.max(1) as f64);
     Ok(())
 }
@@ -772,7 +845,7 @@ fn snapshot(
     use ratatui::backend::TestBackend;
     use ratatui::style::Modifier;
     let mut terminal = ratatui::Terminal::new(TestBackend::new(cols, rows))?;
-    let mut app = open_app(path, doc_width(cols), false)?;
+    let mut app = open_app(path, doc_width(cols, &crate::config::UiConfig::default()), false)?;
     terminal.draw(|frame| app.draw(frame))?;
     app.scroll_for_snapshot(scroll);
     if let Some(quote) = select {
@@ -818,7 +891,9 @@ fn snapshot(
 #[cfg(test)]
 #[allow(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
-    use super::last_options;
+    use super::{doc_width, last_options};
+    use crate::config::UiConfig;
+    use crate::notes_rail::RailStart;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|&arg| arg.to_owned()).collect()
@@ -828,5 +903,44 @@ mod tests {
     fn last_offers_the_configured_count_and_pick_overrides_it() {
         assert_eq!(last_options(&args(&["--newest"]), 60).expect("parses").pick, 60);
         assert_eq!(last_options(&args(&["--pick", "5"]), 60).expect("parses").pick, 5);
+    }
+
+    #[test]
+    fn a_panic_turns_the_input_modes_off_before_the_hook_that_gives_the_screen_back() {
+        use std::sync::{Arc, Mutex};
+        use std::thread;
+        // Only this thread's panic is recorded; any other test's goes to the hook as before.
+        let here = thread::current().id();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let original: Arc<super::PanicHook> = Arc::new(std::panic::take_hook());
+        let (released, given_back, others) = (Arc::clone(&order), Arc::clone(&order), Arc::clone(&original));
+        let previous: super::PanicHook = Box::new(move |info| {
+            if thread::current().id() == here {
+                given_back.lock().expect("order").push("screen");
+            } else {
+                others(info);
+            }
+        });
+        let release = move || {
+            if thread::current().id() == here {
+                released.lock().expect("order").push("input modes");
+            }
+        };
+        std::panic::set_hook(super::release_first(release, previous));
+        #[allow(clippy::panic, reason = "the hook runs on a panic")]
+        let outcome = std::panic::catch_unwind(|| std::panic::panic_any("on purpose"));
+        drop(std::panic::take_hook());
+        std::panic::set_hook(Box::new(move |info| original(info)));
+        assert!(outcome.is_err());
+        assert_eq!(*order.lock().expect("order"), ["input modes", "screen"]);
+    }
+
+    #[test]
+    fn the_first_frames_width_leaves_out_a_rail_unless_it_always_shows() {
+        let fill = UiConfig { doc_width: 0, ..UiConfig::default() };
+        assert_eq!(doc_width(120, &UiConfig { notes_rail: RailStart::Shown, ..fill }), 120 - 2 - 1 - 36);
+        assert_eq!(doc_width(120, &UiConfig { notes_rail: RailStart::Hidden, ..fill }), 118);
+        assert_eq!(doc_width(120, &fill), 118, "when-notes: the rail comes with the first note");
+        assert_eq!(doc_width(120, &UiConfig::default()), 80);
     }
 }

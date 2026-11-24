@@ -11,7 +11,10 @@ use std::str::FromStr;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+pub(crate) mod review;
+
 use crate::keys::Keymap;
+use crate::notes_rail::RailStart;
 use crate::theme::{Colors, ThemeSetting};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -22,6 +25,9 @@ pub(crate) struct Config {
     pub(crate) deliver: DeliverConfig,
     pub(crate) ui: UiConfig,
     pub(crate) last: LastConfig,
+    /// How the code review draws its diff by default. The review never writes it; it
+    /// remembers the person's choices apart (`review::settings::state`).
+    pub(crate) review: review::ReviewConfig,
     pub(crate) keys: Keymap,
     pub(crate) colors: Colors,
     pub(crate) threads: ThreadsConfig,
@@ -46,6 +52,12 @@ pub(crate) enum ThreadContext {
     Fresh,
 }
 
+/// The reading column a document gets unless `[ui] doc_width` says otherwise: eighty columns,
+/// list markers and quote bars included, which keeps prose near the seventy characters a line
+/// reads best at. Tables and code fit it too: a table's cells wrap, a long code line continues
+/// on the next row.
+pub(crate) const DOC_WIDTH: u16 = 80;
+
 /// Which palette the app starts from; `[colors]` adjusts individual roles of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -57,14 +69,17 @@ pub(crate) struct UiConfig {
     pub(crate) horizontal_margin: u16,
     /// Widest the app gets, centered in the terminal. Zero fills the terminal.
     pub(crate) max_width: u16,
-    /// Widest the document's text gets; spare columns sit between it and the rail. Zero
-    /// lets the document take every column the rail leaves.
+    /// Widest the document's text gets: the reading column, centred in the columns the tree
+    /// and the rail leave. Zero lets the text take every column the rail leaves.
     pub(crate) doc_width: u16,
     /// Copy a mouse selection to the clipboard on release. Off leaves the clipboard alone
     /// until `copy` (`y`) on the waiting selection.
     pub(crate) copy_on_select: bool,
     /// Widest the comment box gets, borders included; a narrower pane narrows it further.
     pub(crate) comment_width: u16,
+    /// How the notes rail starts: `when-notes`, `shown` or `hidden`. A choice made with
+    /// `toggle-notes` (`z`) is remembered and wins over it; see `notes_rail`.
+    pub(crate) notes_rail: RailStart,
 }
 
 impl Default for UiConfig {
@@ -73,9 +88,10 @@ impl Default for UiConfig {
             theme: ThemeSetting::default(),
             horizontal_margin: 0,
             max_width: 0,
-            doc_width: 0,
+            doc_width: DOC_WIDTH,
             copy_on_select: true,
             comment_width: 64,
+            notes_rail: RailStart::default(),
         }
     }
 }
@@ -177,15 +193,19 @@ pub(crate) struct RexConfig {
     pub(crate) placement: RexPlacement,
 }
 
-/// Where a Rex review opens. Rex has no overlay; a popup is a floating layer.
+/// Where a Rex review opens. Rex has no overlay; a popup is a floating layer, and a tab is a
+/// Rex window of its own (the Mac app shows a session's windows as tabs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum RexPlacement {
     /// A split to the right of the agent's block, so the agent stays in view.
-    #[default]
     Split,
     /// A floating layer over the agent's window.
     Popup,
+    /// A new tab holding only the review, at full size, as Herdr's overlay is. Closing the
+    /// review closes the tab and shows the agent's pane again.
+    #[default]
+    Tab,
 }
 
 impl FromStr for RexPlacement {
@@ -195,7 +215,8 @@ impl FromStr for RexPlacement {
         match s {
             "split" => Ok(Self::Split),
             "popup" => Ok(Self::Popup),
-            other => anyhow::bail!("unknown Rex placement {other:?}; expected split or popup"),
+            "tab" => Ok(Self::Tab),
+            other => anyhow::bail!("unknown Rex placement {other:?}; expected split, popup or tab"),
         }
     }
 }
@@ -243,9 +264,13 @@ impl Config {
 
     /// Read the config file for this process; a missing file is the default config.
     pub(crate) fn load() -> Result<Self> {
+        Self::load_from(&Self::path())
+    }
+
+    /// Where this process reads its config file.
+    pub(crate) fn path() -> PathBuf {
         let home = std::env::home_dir().unwrap_or_else(|| PathBuf::from("/"));
-        let path = config_path(|k| std::env::var(k).ok(), &home);
-        Self::load_from(&path)
+        config_path(|k| std::env::var(k).ok(), &home)
     }
 
     pub(crate) fn load_from(path: &Path) -> Result<Self> {
@@ -253,6 +278,21 @@ impl Config {
             Ok(text) => Self::parse(&text).with_context(|| format!("in {}", path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+        }
+    }
+
+    /// The config for a screen: the file at `path`, or the defaults when it cannot be loaded,
+    /// with one line for the footer that says so and why.
+    pub(crate) fn load_for_screen(path: &Path) -> (Self, Option<String>) {
+        match Self::load_from(path) {
+            Ok(config) => (config, None),
+            Err(error) => {
+                let reason = error.root_cause();
+                (
+                    Self::default(),
+                    Some(format!("config not loaded: {reason}; using defaults ({})", path.display())),
+                )
+            }
         }
     }
 
@@ -291,14 +331,29 @@ mod tests {
     }
 
     #[test]
-    fn rex_opens_in_a_split_unless_a_popup_is_asked_for_and_has_no_overlay() {
-        assert_eq!(Config::default().rex.placement, RexPlacement::Split);
+    fn rex_opens_in_a_tab_unless_a_split_or_popup_is_asked_for_and_has_no_overlay() {
+        assert_eq!(Config::default().rex.placement, RexPlacement::Tab);
+        let split = Config::parse("[rex]\nplacement = \"split\"\n").expect("parses");
+        assert_eq!(
+            split.rex.placement,
+            RexPlacement::Split,
+            "a setting written for the old default still holds"
+        );
         let popup = Config::parse("[rex]\nplacement = \"popup\"\n").expect("parses");
         assert_eq!(popup.rex.placement, RexPlacement::Popup);
         assert_eq!(popup.herdr, HerdrConfig::default());
         let err = Config::parse("[rex]\nplacement = \"overlay\"\n").expect_err("rejected");
         assert!(err.to_string().contains("overlay"), "{err}");
         assert!("overlay".parse::<RexPlacement>().is_err());
+    }
+
+    #[test]
+    fn rex_opens_full_size_in_a_tab_of_its_own_when_asked() {
+        let tab = Config::parse("[rex]\nplacement = \"tab\"\n").expect("parses");
+        assert_eq!(tab.rex.placement, RexPlacement::Tab);
+        assert_eq!("tab".parse::<RexPlacement>().ok(), Some(RexPlacement::Tab));
+        let err = "full".parse::<RexPlacement>().expect_err("rejected").to_string();
+        assert_eq!(err, "unknown Rex placement \"full\"; expected split, popup or tab");
     }
 
     #[test]
@@ -390,10 +445,10 @@ mod tests {
     }
 
     #[test]
-    fn widths_default_to_filling_the_terminal_and_roundtrip() {
+    fn widths_default_to_a_reading_column_in_a_full_terminal_and_roundtrip() {
         assert_eq!(Config::default().ui.horizontal_margin, 0);
         assert_eq!(Config::default().ui.max_width, 0);
-        assert_eq!(Config::default().ui.doc_width, 0);
+        assert_eq!(Config::default().ui.doc_width, DOC_WIDTH);
         let config =
             Config::parse("[ui]\nhorizontal_margin = 2\nmax_width = 168\ndoc_width = 120\n").expect("parses");
         assert_eq!((config.ui.horizontal_margin, config.ui.max_width, config.ui.doc_width), (2, 168, 120));
@@ -414,6 +469,20 @@ mod tests {
     }
 
     #[test]
+    fn the_notes_rail_waits_for_notes_unless_set_and_a_bad_value_is_named() {
+        assert_eq!(Config::default().ui.notes_rail, RailStart::WhenNotes);
+        for (text, start) in
+            [("shown", RailStart::Shown), ("hidden", RailStart::Hidden), ("when-notes", RailStart::WhenNotes)]
+        {
+            let config = Config::parse(&format!("[ui]\nnotes_rail = \"{text}\"\n")).expect("parses");
+            assert_eq!(config.ui.notes_rail, start);
+            assert_eq!(Config::parse(&config.to_toml().expect("serializes")).expect("parses"), config);
+        }
+        let err = Config::parse("[ui]\nnotes_rail = \"off\"\n").expect_err("rejected");
+        assert!(err.to_string().contains("off"), "{err}");
+    }
+
+    #[test]
     fn the_picker_offers_25_messages_unless_set() {
         assert_eq!(Config::default().last.pick, 25);
         assert_eq!(Config::parse("[last]\npick = 60\n").expect("parses").last.pick, 60);
@@ -423,6 +492,31 @@ mod tests {
     fn copy_on_select_defaults_on_and_turns_off() {
         assert!(Config::default().ui.copy_on_select);
         assert!(!Config::parse("[ui]\ncopy_on_select = false\n").expect("parses").ui.copy_on_select);
+    }
+
+    #[test]
+    fn a_config_that_does_not_load_gives_the_defaults_and_one_line_naming_the_problem() {
+        let dir = std::env::temp_dir().join(format!("plannotator-tui-config-notice-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("config.toml");
+        assert_eq!(Config::load_for_screen(&path), (Config::default(), None), "a missing file is fine");
+        // One bad value anywhere drops the whole file, `copy_on_select = false` with it.
+        std::fs::write(&path, "[ui]\ncopy_on_select = false\n\n[review]\nwhitespace = \"hide\"\n")
+            .expect("write");
+        let (config, notice) = Config::load_for_screen(&path);
+        assert_eq!(config, Config::default());
+        assert!(config.ui.copy_on_select, "the fallback is unchanged: the defaults");
+        let notice = notice.expect("a notice");
+        assert!(notice.starts_with("config not loaded: "), "{notice}");
+        assert!(
+            notice.contains("hide") && notice.contains("; using defaults ("),
+            "the problem first: {notice}"
+        );
+        assert!(notice.ends_with("config.toml)"), "then the file: {notice}");
+        std::fs::write(&path, "[ui]\ncopy_on_select = false\n").expect("write");
+        let (config, notice) = Config::load_for_screen(&path);
+        assert!(!config.ui.copy_on_select && notice.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

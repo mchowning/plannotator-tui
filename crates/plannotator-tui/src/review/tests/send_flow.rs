@@ -31,6 +31,7 @@ fn send_carries_new_notes_and_resending_after_an_edit_carries_only_the_edit() {
     );
     assert!(first.contains("argv may be empty"));
     assert_eq!(screen.send_state, SendState::Sent);
+    assert_eq!(screen.send_label(), "Sent ✓ ▸ test agent");
     keys(&mut screen, "E");
     assert_eq!(fixture.sent().len(), 1, "nothing new to send");
 
@@ -39,6 +40,7 @@ fn send_carries_new_notes_and_resending_after_an_edit_carries_only_the_edit() {
     keys(&mut screen, "e");
     screen.handle_event(Event::Paste(", or missing".into())).expect("paste");
     press(&mut screen, KeyCode::Enter);
+    assert_eq!(screen.send_label(), "Send 1 new ▸ test agent (E)", "the edit is new again");
     keys(&mut screen, "E");
     let sent = fixture.sent();
     let second = sent.last().expect("second send");
@@ -62,6 +64,7 @@ fn a_blocked_agent_keeps_the_notes_pending_and_says_so() {
     assert!(matches!(screen.send_state, SendState::Blocked(_)));
     assert_eq!(screen.store.pending().len(), 1);
     assert_eq!(screen.status.as_deref(), Some("test agent is at a dialog \u{b7} E retry"));
+    assert_eq!(screen.send_label(), "test agent at a dialog · retry (E)");
     fixture.agent.outcome.set(Outcome::Delivered);
     keys(&mut screen, "E");
     assert_eq!(screen.store.pending().len(), 0);
@@ -127,4 +130,84 @@ fn a_send_is_archived_as_a_review_of_this_changeset() {
         (note["file"].as_str(), note["lineStart"].as_u64(), note["side"].as_str()),
         (Some("app.py"), Some(9), Some("new"))
     );
+}
+
+/// The clipboard a review falls back to, recording what it would have copied.
+#[derive(Debug, Default, Clone)]
+pub(super) struct FallbackCopy {
+    pub(super) copied: Rc<RefCell<Vec<String>>>,
+}
+
+impl Delivery for FallbackCopy {
+    fn describe(&self) -> String {
+        "clipboard".into()
+    }
+    fn is_fallback(&self) -> bool {
+        true
+    }
+    fn deliver(&self, text: &str) -> Result<(), DeliveryError> {
+        self.copied.borrow_mut().push(text.to_owned());
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_code_review_with_no_target_asks_which_agent_like_a_document_review() {
+    use crate::herdr::agents::{HerdrAgents, fake_herdr};
+    use crate::ui::agent_picker::{AgentFinder, Reach};
+    let fixture = Fixture::new("ask-agent");
+    let mut screen = fixture.open();
+    let copy = FallbackCopy::default();
+    screen.delivery = Box::new(copy.clone());
+    let root = screen.real_root();
+    let fake = fixture.dir.join("fake herdr");
+    let bin = fake_herdr(
+        &fake,
+        &serde_json::json!({"result": {"type": "agent_list", "agents": [
+            {"agent": "codex", "agent_status": "working", "workspace_id": "w1", "tab_id": "w1:t2", "pane_id": "w1:p4", "cwd": root},
+            {"agent": "claude", "agent_status": "idle", "workspace_id": "w2", "tab_id": "w2:t1", "pane_id": "w2:p1", "cwd": "/elsewhere"},
+        ]}}),
+    );
+    let finder = AgentFinder {
+        pi_root: Some(fixture.dir.join("registry")),
+        herdr: Some(HerdrAgents { bin, own_pane: Some("w1:p9".into()) }),
+        rex: None,
+        ask_on_send: true,
+    };
+    screen.reach = Reach::start_with(finder, root.clone(), None);
+    screen.reach.find(&root);
+    note(&mut screen, 9, "name the total");
+    assert_eq!(screen.send_label(), "Send 1 new ▸ choose agent (E)");
+    let header = frame(&mut screen, 120, 40);
+    assert!(row_with(&header, "Send 1 new").contains("choose agent"));
+
+    keys(&mut screen, "E");
+    assert_eq!(screen.mode, Mode::PickTarget);
+    let rows = frame(&mut screen, 120, 40);
+    if let Some(dir) = std::env::var_os("AGENT_PICKER_PROOF_DIR") {
+        std::fs::create_dir_all(&dir).expect("proof dir");
+        std::fs::write(PathBuf::from(dir).join("code-review-send-opens-picker.txt"), rows.join("\n"))
+            .expect("proof");
+    }
+    assert!(row_with(&rows, "Copy to clipboard").contains('│'));
+    // The Codex in the repository comes first and has the cursor.
+    press(&mut screen, KeyCode::Enter);
+    let prompts = read(&fake.join("prompts"));
+    assert!(prompts.starts_with("w1:p4\n") && prompts.contains("name the total"), "{prompts}");
+    assert_eq!(screen.status.as_deref(), Some("sent 1 note(s) → codex in w1:p4"));
+    assert_eq!(copy.copied.borrow().len(), 0);
+
+    // Back to the clipboard through `P`; then the copy row copies.
+    keys(&mut screen, "P");
+    keys(&mut screen, "jj");
+    press(&mut screen, KeyCode::Enter);
+    assert_eq!(screen.delivery.describe(), "clipboard");
+    note(&mut screen, 14, "argv may be empty");
+    keys(&mut screen, "E");
+    assert_eq!(screen.mode, Mode::PickTarget);
+    keys(&mut screen, "k");
+    press(&mut screen, KeyCode::Enter);
+    assert_eq!(copy.copied.borrow().len(), 1);
+    assert_eq!(screen.status.as_deref(), Some("copied 1 note(s) → clipboard"));
 }
