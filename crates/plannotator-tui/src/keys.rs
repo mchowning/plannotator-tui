@@ -137,6 +137,23 @@ pub(crate) enum Action {
     /// Move the line between a split diff's sides left or right: less or more of the old side.
     SplitLeft,
     SplitRight,
+    /// Pick what the code review shows: uncommitted, unstaged or staged changes, the branch,
+    /// or one of the recent commits.
+    PickChanges,
+    /// Post the notes to the pull request on GitHub as one review, after a summary.
+    PostToGithub,
+    /// Mark the commit under the change picker's cursor, or unmark it: Enter then reviews
+    /// the commits from the first mark to the last as one review.
+    MarkCommit,
+    /// Make the list, quote, definition list or table the selected block is part of one
+    /// block, for this session.
+    JoinBlock,
+    /// Split the selected list, quote, definition list or table into its items, for this
+    /// session.
+    SplitBlock,
+    /// On the page `last` opens for a session with no reply yet: show the agent pane's recent
+    /// output instead.
+    ShowScreen,
 }
 
 use Action::{
@@ -152,8 +169,9 @@ use Action::{
     PreviousMatch, PreviousUnviewed, Search, Suggest, ToggleFiles, ToggleLayout, ToggleViewed, ToggleWrap,
     WholeBase, WholeFile,
 };
-use Action::{DiffSettings, SplitLeft, SplitRight, ToggleWhitespace};
+use Action::{DiffSettings, MarkCommit, PickChanges, PostToGithub, SplitLeft, SplitRight, ToggleWhitespace};
 use Action::{FilterFiles, FilterKinds, GoToDefinition, HideViewed, JumpBack, JumpForward};
+use Action::{JoinBlock, ShowScreen, SplitBlock};
 use Action::{NarrowColumn, NarrowFiles, NarrowNotes, ToggleNotes, WidenColumn, WidenFiles, WidenNotes};
 
 /// Browsing, before the focused pane gets the key. `thread` and `resolve` act on the
@@ -182,6 +200,7 @@ pub(crate) const GLOBAL: &[Action] = &[
     Resolve,
     PickTarget,
     ToggleNotes,
+    ShowScreen,
 ];
 pub(crate) const TREE: &[Action] = &[Down, Up, Confirm, Right, ToggleHidden, Back];
 /// `next` and `previous` step through unread notes here; `left` goes back to the document.
@@ -227,6 +246,8 @@ pub(crate) const DOCUMENT: &[Action] = &[
     Search,
     NextMatch,
     PreviousMatch,
+    JoinBlock,
+    SplitBlock,
 ];
 /// Marking the selected block, tried only when no `DOCUMENT` action claims the key. They sit
 /// outside `SHARED` so a config that gave `a` or `d` to a document action keeps loading.
@@ -253,7 +274,8 @@ pub(crate) const PICK: &[Action] = &[Down, Up, PageDown, PageUp, Top, Bottom, Co
 pub(crate) const PICK_TARGET: &[Action] = &[Down, Up, Confirm, Back, PickTarget, Interrupt];
 pub(crate) const ARCHIVE: &[Action] = &[Down, Up, Confirm, Back, Archive, Quit, Interrupt];
 
-/// A code review, before the focused pane gets the key.
+/// A code review, before the focused pane gets the key. `approve` is not here: it is live
+/// only in a gated review, where it keeps only the keys these contexts leave free.
 pub(crate) const REVIEW_GLOBAL: &[Action] = &[
     Quit,
     Interrupt,
@@ -265,6 +287,7 @@ pub(crate) const REVIEW_GLOBAL: &[Action] = &[
     FinishReview,
     UndoFinish,
     ChangeComment,
+    PostToGithub,
     Reload,
     PickTarget,
     Help,
@@ -272,6 +295,7 @@ pub(crate) const REVIEW_GLOBAL: &[Action] = &[
     NarrowNotes,
     WidenNotes,
     DiffSettings,
+    PickChanges,
 ];
 /// The diff. `left` and `right` pick the old and the new side.
 pub(crate) const DIFF: &[Action] = &[
@@ -339,13 +363,49 @@ pub(crate) const FILES: &[Action] = &[
 pub(crate) const KINDS: &[Action] = &[Down, Up, Confirm, Back, FilterKinds, Interrupt];
 /// The code review's notes rail.
 pub(crate) const NOTES: &[Action] = &[Down, Up, Confirm, Edit, Remove, Back];
-pub(crate) const REVIEW_MENU: &[Action] =
-    &[Down, Up, Confirm, Back, ReviewMenu, Interrupt, ChangeComment, ResendAll, FinishReview, UndoFinish];
+pub(crate) const REVIEW_MENU: &[Action] = &[
+    Down,
+    Up,
+    Confirm,
+    Back,
+    ReviewMenu,
+    Interrupt,
+    ChangeComment,
+    PostToGithub,
+    ResendAll,
+    FinishReview,
+    UndoFinish,
+];
+/// The summary before a post to GitHub: `left`/`right` choose the verdict, `confirm` posts,
+/// `back` cancels.
+pub(crate) const POST_REVIEW: &[Action] = &[Left, Right, Confirm, Back, Interrupt];
 /// The code review's diff settings: up and down pick a setting, left and right change it,
 /// Enter (and Space) moves it on; the settings key again closes the menu.
 pub(crate) const SETTINGS: &[Action] = &[Down, Up, Left, Right, Confirm, Back, DiffSettings, Interrupt];
+/// The change picker (`pick-changes`, or `review --pick`): `pick-changes` again closes it.
+pub(crate) const PICK_CHANGES: &[Action] = &[
+    Down,
+    Up,
+    PageDown,
+    PageUp,
+    Top,
+    Bottom,
+    Confirm,
+    Back,
+    Reload,
+    Help,
+    PickChanges,
+    MarkCommit,
+    Quit,
+    Interrupt,
+];
 /// The code review's key help: the motions scroll it when it does not fit; the rest close it.
 pub(crate) const HELP: &[Action] = &[Back, Help, Quit, Interrupt, Down, Up, PageDown, PageUp];
+
+/// What reads a keypress while browsing a code review, which a gated review's `approve`
+/// yields to.
+#[cfg_attr(not(unix), allow(dead_code, reason = "only the code review, Unix-only, asks"))]
+const REVIEW_BROWSING: [&[Action]; 4] = [REVIEW_GLOBAL, DIFF, NOTES, FILES];
 
 /// Contexts that read the same keypress: the global keys come first while browsing, and
 /// roaming tries the motions before the document's own keys.
@@ -367,12 +427,14 @@ const SHARED: &[&[&[Action]]] = &[
     &[REVIEW_GLOBAL, FILES],
     &[KINDS],
     &[REVIEW_MENU],
+    &[POST_REVIEW],
     &[SETTINGS],
+    &[PICK_CHANGES],
     &[HELP],
 ];
 
 /// Named keys, spelled as the config file writes them.
-const NAMED: [(&str, KeyCode); 13] = [
+const NAMED: [(&str, KeyCode); 14] = [
     ("Up", KeyCode::Up),
     ("Down", KeyCode::Down),
     ("Left", KeyCode::Left),
@@ -386,6 +448,7 @@ const NAMED: [(&str, KeyCode); 13] = [
     ("Tab", KeyCode::Tab),
     ("Delete", KeyCode::Delete),
     ("Backspace", KeyCode::Backspace),
+    ("Space", KeyCode::Char(' ')),
 ];
 
 /// One binding: a character or a named key, optionally with Ctrl.
@@ -424,10 +487,10 @@ impl Key {
         self.code == code && if self.ctrl { key.modifiers == KeyModifiers::CONTROL } else { !held_ctrl }
     }
 
-    /// How the in-app hints spell the key: `j`, `G`, `enter`, `ctrl+d`.
+    /// How the in-app hints spell the key: `j`, `G`, `enter`, `space`, `ctrl+d`.
     fn hint(self) -> String {
         match self.code {
-            KeyCode::Char(_) => self.to_string(),
+            KeyCode::Char(c) if c != ' ' => self.to_string(),
             _ => self.to_string().to_lowercase(),
         }
     }
@@ -574,14 +637,25 @@ const DEFAULTS: &[(Action, &[Key])] = &[
     (DiffSettings, &[ch(',')]),
     (SplitLeft, &[ch('(')]),
     (SplitRight, &[ch(')')]),
+    (PickChanges, &[ch('p')]),
+    // G for GitHub; free in every code review context.
+    (PostToGithub, &[ctrl('g')]),
+    (MarkCommit, &[ch(' ')]),
+    // Vim's J joins lines; K is beside it.
+    (JoinBlock, &[ch('J')]),
+    (SplitBlock, &[ch('K')]),
+    // s for screen; free wherever a document review reads keys.
+    (ShowScreen, &[ch('s')]),
 ];
 
 /// Actions added after configs were written: `approve` (live only in a gated review), `copy`
 /// (on a waiting selection), `word-end`, `visual-line`, the code review's own, the reading
-/// column's, `toggle-notes` and search. The newest come first (`toggle-whitespace`, then
-/// `diff-settings`, `split-left` and `split-right`, then `copy-lines`), so they yield a key
-/// before an older action does. The fork's own (`general-comment`, the rail's `next`,
-/// `previous` and `toggle-unread`, `thread` and `resolve`) come before all of them.
+/// column's, `toggle-notes` and search. The newest come first (`show-screen`, then `join-block`
+/// and `split-block`, then `mark-commit`, then `post-to-github`, then `pick-changes`, then
+/// `toggle-whitespace`, then `diff-settings`, `split-left` and `split-right`, then
+/// `copy-lines`), so they yield a key before an older action does. The fork's own
+/// (`general-comment`, the rail's `next`, `previous` and `toggle-unread`, `thread` and
+/// `resolve`) come before all of them.
 const LATE: &[Action] = &[
     GeneralComment,
     Next,
@@ -589,6 +663,12 @@ const LATE: &[Action] = &[
     ToggleUnread,
     Thread,
     Resolve,
+    ShowScreen,
+    JoinBlock,
+    SplitBlock,
+    MarkCommit,
+    PostToGithub,
+    PickChanges,
     ToggleWhitespace,
     DiffSettings,
     SplitLeft,
@@ -682,6 +762,33 @@ impl Keymap {
     /// The action's first key as the hints spell it; empty when it is unbound.
     pub(crate) fn hint(&self, action: Action) -> String {
         self.keys(action).first().map(|key| key.hint()).unwrap_or_default()
+    }
+
+    /// The action's first key that no action of `context` takes, as the hints spell it;
+    /// empty when there is none.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the code review, Unix-only, asks"))]
+    pub(crate) fn hint_besides(&self, action: Action, context: &[Action]) -> String {
+        let taken =
+            |key: &Key| context.iter().any(|&other| other != action && self.keys(other).contains(key));
+        self.keys(action).iter().find(|key| !taken(key)).map(|key| key.hint()).unwrap_or_default()
+    }
+
+    /// Whether `key` approves a gated code review: an `approve` key that no other code review
+    /// action takes. `approve` is in no code review context, so a key given to it never
+    /// takes one from them in a review that is not gated (decision 18).
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the code review, Unix-only, asks"))]
+    pub(crate) fn approves_in_review(&self, key: &KeyEvent) -> bool {
+        self.is(Approve, key) && !REVIEW_BROWSING.iter().copied().flatten().any(|&other| self.is(other, key))
+    }
+
+    /// The first `approve` key a gated code review keeps ([`Self::approves_in_review`]), as
+    /// the hints spell it; empty when there is none.
+    #[cfg_attr(not(unix), allow(dead_code, reason = "only the code review, Unix-only, asks"))]
+    pub(crate) fn approve_hint_in_review(&self) -> String {
+        let taken = |key: &Key| {
+            REVIEW_BROWSING.iter().copied().flatten().any(|&other| self.keys(other).contains(key))
+        };
+        self.keys(Approve).iter().find(|key| !taken(key)).map(|key| key.hint()).unwrap_or_default()
     }
 
     /// `key label` for a hint line, or nothing when the action is unbound, so an unbound
@@ -832,6 +939,12 @@ impl Action {
             Self::DiffSettings => "diff-settings",
             Self::SplitLeft => "split-left",
             Self::SplitRight => "split-right",
+            Self::PickChanges => "pick-changes",
+            Self::PostToGithub => "post-to-github",
+            Self::MarkCommit => "mark-commit",
+            Self::JoinBlock => "join-block",
+            Self::SplitBlock => "split-block",
+            Self::ShowScreen => "show-screen",
         }
     }
 }

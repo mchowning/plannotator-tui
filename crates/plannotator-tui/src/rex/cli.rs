@@ -103,9 +103,11 @@ fn configured(placement: Option<RexPlacement>) -> Result<RexPlacement> {
     }
 }
 
-/// `plannotator-tui rex review [--staged | --base REF | --commit SHA | PR]`: a code review of the
-/// block's repository, beside it. A folder outside a repository, or with nothing to review,
-/// fails before any split opens.
+/// `plannotator-tui rex review [--staged | --unstaged | --base REF | --commit SHA | PR |
+/// --pick]`: a code review of the block's repository, beside it. A folder outside a
+/// repository, or a scope named with nothing to review, fails before any split opens; a bare
+/// review with nothing to show, and `--pick`, open the change picker, which captures nothing
+/// first. `--gate` adds Approve.
 fn code_review(args: &[String]) -> Result<()> {
     #[cfg(unix)]
     {
@@ -139,13 +141,13 @@ fn review_block(args: &[String]) -> Result<()> {
         }
     }
     let refusal = "rex review takes no folder: it reviews the block's repository";
-    let request = crate::review::scope::request(&scope, refusal)?;
+    let (request, gate) = crate::review::scope::request(&scope, refusal)?;
     let block = target_block(block)?;
     let rex = Rex::from_lookup(|k| std::env::var(k).ok(), session)?;
     let fg = launch::agent(&rex, &block)?;
     let folder = fg.cwd.clone().with_context(|| format!("block {block} reports no folder"))?;
     let (repo, scope) = crate::review::scope::changes(&folder, &request)?;
-    let review = Review::Code { scope, repo };
+    let review = Review::Code { scope, repo, gate };
     launch::open(&rex, &block, &fg, &review, handoff, configured(placement)?)
 }
 
@@ -167,8 +169,11 @@ fn pane(args: &[String]) -> Result<()> {
         },
         Some("terminal") => pane_terminal(args.get(1..).unwrap_or_default()),
         Some("review") => match args.get(1..).unwrap_or_default() {
-            [scope, repo] => review_pane(scope, Some(std::path::Path::new(repo))),
-            _ => Err(anyhow::anyhow!("rex pane review takes a scope and a repository\n{USAGE}")),
+            [scope, repo] => review_pane(scope, Some(std::path::Path::new(repo)), false),
+            [scope, repo, gate] if gate == "--gate" => {
+                review_pane(scope, Some(std::path::Path::new(repo)), true)
+            }
+            _ => Err(anyhow::anyhow!("rex pane review takes a scope and a repository, then --gate\n{USAGE}")),
         },
         _ => Err(anyhow::anyhow!(USAGE)),
     };
@@ -236,10 +241,10 @@ mod tests {
             err(&["review", "../other"]),
             "rex review takes no folder: it reviews the block's repository"
         );
-        assert!(err(&["review", "--gate"]).starts_with("unknown flag --gate"));
+        assert!(err(&["review", "--wat"]).starts_with("unknown flag --wat"));
         assert_eq!(
             err(&["review", "--staged", "--commit", "HEAD"]),
-            "pick one of --staged, --base, --commit and a pull request"
+            "pick one of --staged, --unstaged, --base, --commit and a pull request"
         );
         assert!(err(&["review", "--placement", "overlay"]).contains("split, popup or tab"));
     }

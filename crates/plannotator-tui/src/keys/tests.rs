@@ -143,6 +143,22 @@ fn a_config_that_gave_approves_key_away_still_loads() {
 }
 
 #[test]
+fn approves_key_takes_nothing_from_the_code_review_and_yields_to_it_in_a_gated_one() {
+    let shift_a = press(KeyCode::Char('A'), KeyModifiers::SHIFT);
+    let keymap = Keymap::default();
+    assert!(keymap.approves_in_review(&shift_a));
+    assert_eq!(keymap.approve_hint_in_review(), "A");
+    // Given a code review key, approve keeps it for documents; suggest keeps it everywhere.
+    let keymap = parse("approve = [\"s\", \"Y\"]\n").expect("approve is in no code review context");
+    let s = press(KeyCode::Char('s'), KeyModifiers::NONE);
+    assert_eq!(keymap.action(&s, DIFF), Some(Suggest));
+    assert!(!keymap.approves_in_review(&s), "s still suggests in a gated review");
+    assert!(keymap.approves_in_review(&press(KeyCode::Char('Y'), KeyModifiers::SHIFT)));
+    assert_eq!(keymap.approve_hint_in_review(), "Y");
+    assert_eq!(parse("approve = [\"s\"]\n").expect("loads").approve_hint_in_review(), "");
+}
+
+#[test]
 fn word_end_and_visual_line_yield_to_an_older_config() {
     let keymap = Keymap::default();
     assert_eq!(keymap.action(&press(KeyCode::Char('e'), KeyModifiers::NONE), MOTION), Some(WordEnd));
@@ -343,4 +359,127 @@ fn the_whitespace_key_is_shift_w_and_yields_to_an_older_config_that_gave_it_away
     }
     let keymap = parse("toggle-files = [\"W\"]\n").expect("loads");
     assert_eq!(keymap.action(&shift_w, DIFF), Some(ToggleFiles), "the user's meaning stays");
+}
+
+#[test]
+fn pick_changes_is_p_in_the_code_review_and_yields_to_an_older_config_that_gave_it_away() {
+    let p = press(KeyCode::Char('p'), KeyModifiers::NONE);
+    let keymap = Keymap::default();
+    assert_eq!(keymap.action(&p, REVIEW_GLOBAL), Some(PickChanges));
+    assert_eq!(keymap.action(&p, PICK_CHANGES), Some(PickChanges), "again closes the picker");
+    assert_eq!(keymap.action(&p, GLOBAL), Some(PickMessage), "the document review keeps its p");
+    // (config, `pick-changes`)
+    let table = [
+        ("", "p"),
+        ("next-file = [\"p\"]\n", ""),
+        ("toggle-files = [\"p\"]\n", ""),
+        // (`help = ["p"]` clashes with `pick-message` here: the fork makes `help` global.)
+        // `p` in the document screen only: the code review keeps it.
+        ("pick-message = [\"p\", \"ctrl+m\"]\n", "p"),
+        ("pick-changes = [\"ctrl+r\"]\n", "ctrl+r"),
+        ("pick-changes = []\n", ""),
+    ];
+    for (config, key) in table {
+        let keymap = parse(config).unwrap_or_else(|err| panic!("{config:?} loads: {err}"));
+        assert_eq!(keymap.check(), Ok(()), "{config:?}");
+        assert_eq!(keymap.hint(PickChanges), key, "pick-changes in {config:?}");
+    }
+}
+
+#[test]
+fn post_to_github_is_ctrl_g_in_the_code_review_and_yields_to_an_older_config_that_gave_it_away() {
+    let ctrl_g = press(KeyCode::Char('g'), KeyModifiers::CONTROL);
+    let keymap = Keymap::default();
+    assert_eq!(keymap.action(&ctrl_g, REVIEW_GLOBAL), Some(PostToGithub));
+    // (config, `post-to-github`)
+    let table = [
+        ("", "ctrl+g"),
+        ("send = [\"ctrl+g\"]\n", ""),
+        ("next-hunk = [\"ctrl+g\"]\n", ""),
+        ("toggle-notes = [\"ctrl+g\"]\n", ""),
+        // `ctrl+g` in the document screen only: the code review keeps it.
+        ("word-forward = [\"ctrl+g\"]\n", "ctrl+g"),
+        ("post-to-github = [\"ctrl+p\"]\n", "ctrl+p"),
+        ("post-to-github = []\n", ""),
+    ];
+    for (config, key) in table {
+        let keymap = parse(config).unwrap_or_else(|err| panic!("{config:?} loads: {err}"));
+        assert_eq!(keymap.check(), Ok(()), "{config:?}");
+        assert_eq!(keymap.hint(PostToGithub), key, "post-to-github in {config:?}");
+    }
+    let keymap = parse("send = [\"ctrl+g\"]\n").expect("loads");
+    assert_eq!(keymap.action(&ctrl_g, REVIEW_GLOBAL), Some(Send), "the user's meaning stays");
+}
+
+#[test]
+fn mark_commit_is_space_in_the_change_picker_only_and_yields_to_an_older_config_that_gave_it_away() {
+    let space = press(KeyCode::Char(' '), KeyModifiers::NONE);
+    let keymap = Keymap::default();
+    assert_eq!(keymap.action(&space, PICK_CHANGES), Some(MarkCommit));
+    assert_eq!(keymap.hint(MarkCommit), "space");
+    assert_eq!(keymap.action(&space, REVIEW_GLOBAL), None, "nowhere else");
+    // (config, `mark-commit`)
+    let table = [
+        ("", "space"),
+        ("confirm = [\"Enter\", \"Space\"]\n", ""),
+        ("mark-commit = [\"m\"]\n", "m"),
+        ("mark-commit = []\n", ""),
+    ];
+    for (config, key) in table {
+        let keymap = parse(config).unwrap_or_else(|err| panic!("{config:?} loads: {err}"));
+        assert_eq!(keymap.check(), Ok(()), "{config:?}");
+        assert_eq!(keymap.hint(MarkCommit), key, "mark-commit in {config:?}");
+    }
+}
+
+#[test]
+fn join_and_split_block_are_shift_j_and_shift_k_in_the_document_and_yield_to_an_older_config() {
+    let (j, k) =
+        (press(KeyCode::Char('J'), KeyModifiers::SHIFT), press(KeyCode::Char('K'), KeyModifiers::SHIFT));
+    let keymap = Keymap::default();
+    assert_eq!(keymap.action(&j, DOCUMENT), Some(JoinBlock));
+    assert_eq!(keymap.action(&k, DOCUMENT), Some(SplitBlock));
+    assert_eq!(keymap.action(&j, DIFF), None, "the document's only");
+    // (config, `join-block`, `split-block`)
+    let table = [
+        ("", "J", "K"),
+        ("down = [\"J\"]\n", "", "K"),
+        ("send = [\"K\"]\n", "J", ""),
+        ("join-block = [\"ctrl+j\"]\n", "ctrl+j", "K"),
+        ("split-block = []\n", "J", ""),
+    ];
+    for (config, join, split) in table {
+        let keymap = parse(config).unwrap_or_else(|err| panic!("{config:?} loads: {err}"));
+        assert_eq!(keymap.check(), Ok(()), "{config:?}");
+        assert_eq!(
+            (keymap.hint(JoinBlock), keymap.hint(SplitBlock)),
+            (join.into(), split.into()),
+            "{config:?}"
+        );
+    }
+}
+
+#[test]
+fn show_screen_is_s_while_browsing_a_document_and_yields_to_an_older_config() {
+    let s = press(KeyCode::Char('s'), KeyModifiers::NONE);
+    let keymap = Keymap::default();
+    assert_eq!(keymap.action(&s, GLOBAL), Some(ShowScreen));
+    assert_eq!(keymap.action(&s, DIFF), Some(Suggest), "the code review keeps its s");
+    // (config, `show-screen`)
+    let table = [
+        ("", "s"),
+        ("send = [\"s\"]\n", ""),
+        ("comment = [\"s\"]\n", ""),
+        // `s` in the code review only: the document review keeps it.
+        ("suggest = [\"s\", \"ctrl+s\"]\n", "s"),
+        ("show-screen = [\"O\"]\n", "O"),
+        ("show-screen = []\n", ""),
+    ];
+    for (config, key) in table {
+        let keymap = parse(config).unwrap_or_else(|err| panic!("{config:?} loads: {err}"));
+        assert_eq!(keymap.check(), Ok(()), "{config:?}");
+        assert_eq!(keymap.hint(ShowScreen), key, "show-screen in {config:?}");
+    }
+    let keymap = parse("comment = [\"s\"]\n").expect("loads");
+    assert_eq!(keymap.action(&s, DOCUMENT), Some(Comment), "the user's meaning stays");
 }

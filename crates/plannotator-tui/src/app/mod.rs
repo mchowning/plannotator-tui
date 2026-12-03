@@ -22,6 +22,7 @@ mod images;
 mod input;
 mod keys;
 mod menu;
+mod no_reply;
 #[cfg(test)]
 mod notes_rail_tests;
 mod pi_target;
@@ -35,6 +36,7 @@ mod review;
 mod review_test_support;
 mod selection;
 mod send;
+mod status;
 #[cfg(test)]
 mod tests;
 mod thread_view;
@@ -183,6 +185,9 @@ struct Open {
     search_index: Option<crate::doc_search::Index>,
     /// The search the document shows; it belongs to this document alone.
     search: Option<doc_search::Search>,
+    /// Where the block selected when `J` joined its list, quote or table starts, so `K`
+    /// selects that part again.
+    joined_at: Option<usize>,
 }
 
 impl Open {
@@ -196,7 +201,17 @@ impl Open {
             }
             _ => Store::transient(),
         };
-        Ok(Self { source, doc, layout, store, disk, disk_noticed: None, search_index: None, search: None })
+        Ok(Self {
+            source,
+            doc,
+            layout,
+            store,
+            disk,
+            disk_noticed: None,
+            search_index: None,
+            search: None,
+            joined_at: None,
+        })
     }
 }
 
@@ -276,6 +291,9 @@ pub(crate) struct App {
     message_transcript: String,
     /// The host-assigned session id, for the archive's `session`; never a path.
     message_session: Option<String>,
+    /// `last` on a session with no reply yet: the pane's recent output, which `show-screen`
+    /// puts in place of the page that says so (`no_reply`). Gone once shown.
+    no_reply_screen: Option<DocumentSource>,
     /// Set for a terminal review: the offsets of line breaks the wrapper inserted inside a
     /// token. Feedback quotes rejoin them and carry no line labels.
     terminal_breaks: Option<Vec<usize>>,
@@ -378,6 +396,7 @@ impl App {
             message_host: String::new(),
             message_transcript: String::new(),
             message_session: None,
+            no_reply_screen: None,
             terminal_breaks: None,
             compose: Compose::default(),
             shift_enter: false,
@@ -654,6 +673,41 @@ impl App {
         self.ensure_selected_visible();
     }
 
+    /// Make the list, quote, definition list or table the selected block is part of one
+    /// block, or with `split` cut it into its items as the config cuts a split one, until
+    /// the document is closed. The selection stays on the text it was on: after a split, on
+    /// the part it was on when the block was joined.
+    fn recut_block(&mut self, split: bool) {
+        let Some(range) = self.open.doc.blocks.get(self.selected).map(|block| block.range.clone()) else {
+            return;
+        };
+        let cut = if split { self.open.doc.cut_of().split() } else { crate::doc::Blocks::WHOLE };
+        if !self.open.doc.recut(self.selected, Some(cut)) {
+            self.status = Some(if split { "nothing to split here" } else { "already one block" }.into());
+            return;
+        }
+        self.open.layout = DocLayout::start(&self.open.doc, self.open.layout.width);
+        self.open.search_index = None;
+        self.open.store.resolve_all(&self.open.doc);
+        let joined_at = self.open.joined_at.take().filter(|at| split && range.contains(at));
+        let start = joined_at.unwrap_or(range.start);
+        let blocks = &self.open.doc.blocks;
+        let block = blocks.iter().position(|block| block.range.end > start).unwrap_or(0);
+        let top = blocks.get(block).map(|block| block.top);
+        let parts = blocks.iter().filter(|block| Some(block.top) == top).count();
+        self.select_block(block);
+        let (done, back) = if parts > 1 {
+            (format!("split into {parts} blocks"), self.keys.labelled(Action::JoinBlock, "joins them"))
+        } else {
+            self.open.joined_at = Some(range.start);
+            ("joined into one block".to_owned(), self.keys.labelled(Action::SplitBlock, "splits it"))
+        };
+        self.status = Some(match back {
+            Some(back) => format!("{done} \u{b7} {back}"),
+            None => done,
+        });
+    }
+
     fn ensure_selected_visible(&mut self) {
         let height = usize::from(self.geometry.doc.height.max(1));
         let rows = self.selected_rows();
@@ -820,10 +874,11 @@ impl App {
         self.open.source = read_file(&path)?;
         self.open.disk = disk;
         self.open.disk_noticed = None;
-        self.open.doc = Document::parse(self.open.source.content.clone());
+        self.open.doc = self.open.doc.reparse(self.open.source.content.clone());
         self.open.layout = DocLayout::start(&self.open.doc, self.open.layout.width);
         self.open.search_index = None;
         self.open.search = None;
+        self.open.joined_at = None;
         self.open.store =
             Store::load(&Location::for_file(&self.data_dir, &self.project, &path), &self.open.doc)?;
         self.refresh_review_counts();

@@ -116,7 +116,8 @@ dimmed. The keys also work without opening the menu.
 | file/folder review | `E` send new · `m` review menu (`R` resend all · `F` finish review · `U` undo · `H` archive) |
 | folder review | `Ctrl+P` open a file by name, including in collapsed folders: type, `↑`/`↓` or click, `Enter`, `Esc` |
 | tree | `j`/`k`; `Enter` open; `.` show/hide dot-prefixed entries (`.agents/`, `.github/`); `E` sends new notes across all reviewed files, including collapsed folders |
-| code review | drag with the mouse or `v` select, `v` again to end; `c` comment; `y` copy the selected lines; `s` suggest code; `C` note on the file; `M` note on the whole change; `o`/`O` whole file now/before; `d` go to definition, `ctrl+o`/`ctrl+i` back/forward; `]`/`[` hunk; `n`/`N` file; `x` viewed; `ctrl+n` next not viewed; `h`/`l` old/new side; `u` split/unified; `w` wrap; `W` hide or show whitespace-only changes; `(`/`)` move the line between the sides (or drag it); `,` diff settings; `f` the file list; `/` filter files by name; `t` filter by kind; `H` hide viewed files; `<`/`>` list width; `{`/`}` notes width (or drag the line between the panes); `z` hide or show the notes; `r` read the diff again (the footer says when it changed on disk); `?` keys |
+| change picker | `j`/`k` row; `enter` review the row, or the marked commits; `space` mark a commit, two marks make a range; `esc` clear the marks you made, then back to the review; `r` list again; `?` keys |
+| code review | drag with the mouse or `v` select, `v` again to end; `c` comment; `y` copy the selected lines; `s` suggest code; `C` note on the file; `M` note on the whole change; `ctrl+g` post the notes to the pull request on GitHub, after a summary (pull request reviews); `o`/`O` whole file now/before; `d` go to definition, `ctrl+o`/`ctrl+i` back/forward; `]`/`[` hunk; `n`/`N` file; `x` viewed; `ctrl+n` next not viewed; `h`/`l` old/new side; `u` split/unified; `w` wrap; `W` hide or show whitespace-only changes; `(`/`)` move the line between the sides (or drag it); `,` diff settings; `f` the file list; `/` filter files by name; `t` filter by kind; `H` hide viewed files; `<`/`>` list width; `{`/`}` notes width (or drag the line between the panes); `z` hide or show the notes; `r` read the diff again (the footer says when it changed on disk); `?` keys |
 
 These are the defaults; every key can be rebound under `[keys]` (see [Keys](#keys)).
 
@@ -132,7 +133,7 @@ described with the other `[ui]` settings.
 ### Approval gate
 
 When a script or an agent must know whether you signed off, add `--gate`. The review gains
-an **Approve** action (`A`, and an `Approve (A)` button on the header's edge) beside Send and
+an **Approve** action (`A`, and an `Approve (A)` button before Send) beside Send and
 quit, and ends with one decision: Approve is `approved`, a successful Send is `annotated`, and
 quitting is `dismissed`. Notes you have not sent yet ride along with an approval
 (`Approve with 2 notes (A)`). Without `--gate` nothing changes.
@@ -202,14 +203,19 @@ In a folder review a search covers the open file only; opening another file drop
 ```sh
 plannotator-tui review                 # uncommitted changes in this repository
 plannotator-tui review --staged        # only what is staged
+plannotator-tui review --unstaged      # only what is not staged yet (untracked files too)
+plannotator-tui review --pick          # pick: uncommitted, unstaged, staged, the branch, a commit
 plannotator-tui review --base main     # everything since this branch left main
 plannotator-tui review --commit 1a2b3c # one commit
 plannotator-tui review ../other-repo   # another repository
 plannotator-tui review 123             # pull request #123 of this repository (also #123)
 plannotator-tui review https://github.com/owner/repo/pull/123
+plannotator-tui review --gate          # with Approve, for an agent waiting on your sign-off
 ```
 
-`review` opens a git diff. Move with `j`/`k`, `]`/`[` for the next or previous hunk, and
+`review` opens a git diff. With nothing uncommitted (and nothing on the branch), it opens
+the [change picker](#pick-what-to-review) instead, so you can pick the commit the agent just
+made; when its output is not a terminal it fails as before. Move with `j`/`k`, `]`/`[` for the next or previous hunk, and
 `n`/`N` for the next or previous file. `h` and `l` go to the old and new side of a line.
 `v` starts a selection and a second `v` ends it. Then:
 
@@ -267,8 +273,22 @@ document review.
 `E` sends the new notes, `S` sends them and closes, and `P` picks the agent to send
 to. Sends go to the same place a document review's do (Herdr pane, Rex, Pi or the
 clipboard, or the agent you choose when nothing named one; see [Choosing the agent](#choosing-the-agent)), and are kept in the feedback archive. `q` asks first when notes are unsent.
-`m` opens the Review menu: `M` comment on the whole change, `R` resend all, `F` finish
-review, `U` undo.
+`m` opens the Review menu: `M` comment on the whole change, `ctrl+g` post to GitHub (in a
+pull request review, see [Posting to GitHub](#posting-to-github)), `R` resend all, `F`
+finish review, `U` undo. `U` also brings back the last note removed in this session, where
+it was.
+
+`review --gate` adds **Approve** (`A`, and an `Approve (A)` button before Send) for an agent
+waiting on your sign-off. It tells the agent the change is approved, with Plannotator's code
+review wording, and closes the review. Notes not yet sent ride along as non-blocking approval
+notes (`Approve with 2 notes (A)`), without the request to discuss findings before changing
+code that a send carries. Approve goes where Send goes, and asks which agent first when Send
+would; it never copies. With no agent at all, the review prints the approval on stdout when it
+closes, for whoever ran it. Quitting sends and prints nothing. Send keeps its meaning: the
+review stays open across sends while the agent works. In a pull request review `A` tells the
+agent only; it does not approve the pull request on GitHub (the `ctrl+g` summary's verdict
+does). A key you give `approve` that a code review action also has stays with that action. The
+launchers take `--gate` too (`herdr review`, `rex review`, `hc review`).
 
 `o` shows the whole file under the cursor as it is now, scrolled to the same line; `O`
 shows it as it was before the change (the base), at the matching old line. The header says
@@ -306,8 +326,8 @@ The header shows the layout as a switch, `Split  Unified` with the one in force 
 the line between the old and the new side to give one side more of the width, or press `(`
 and `)`; a double click on the line makes the sides even again. Each side keeps at least 20
 columns. `,` (or the header's `Settings` button) opens the diff settings: layout, split
-ratio, wrap, line numbers, whitespace, tab width, changed text, colours and background, each
-with its value. `↑`/`↓` pick one,
+ratio, wrap, notes, line numbers, whitespace, tab width, changed text, colours and background,
+each with its value. `↑`/`↓` pick one,
 `←`/`→` change it, `enter` or `space` moves it on (and evens the split ratio), a click on a row
 does the same, and `esc` closes the menu. Every change applies at once and is remembered for
 the next review, however you made it (the menu, the switches, a key or a drag); the menu's
@@ -315,6 +335,24 @@ last row, **Reset to defaults**, forgets those choices and goes back to
 [`[review]`](#how-diffs-open) in the config file, else the defaults. A narrow header gives up
 the key hints first, then the `Wrap` switch, the `Settings` button and the `Review` button,
 and keeps the layout switch longest (as `S  U` when it must).
+
+The settings' **Notes** row draws the notes in the diff, as a pull request's comments sit
+in its diff: `panel` (the default) keeps them in the notes panel only, `inline` draws each in
+a box under the last line it is about, and `both` does both. A box sits over its side of a
+split diff (across both sides when that side is too narrow), several on one line stack in the
+order they were made, and a note on the whole file sits under the file's heading. The box
+shows the note's kind and lines, its author when it is not you, `sent` once sent, and up to
+six lines of its text (a suggestion's code as `-`/`+` lines); `… enter for more` says there
+is more. The cursor stops once on each box: `enter` or `e` opens the note in the comment box
+over it, `delete` removes it (`U` brings it back), `c` or `s` there writes another note on
+the same lines, under it, and a click on a box picks its note (in the panel too). A drag
+selects code only, and boxes never move the line you are on: a note saved on the pane's last
+row says `note saved · below, ↓ shows it`. A pane under 10 rows shows no boxes (`pane too
+small for inline notes`). Notes on the whole change, and
+notes whose lines the diff does not show now (outdated, in a hunk hidden with `W`, in a
+filtered-out file), get no box: the footer counts them (`2 notes not shown inline · z`) and
+the panel lists them. With `inline` the panel starts away whatever notes there are; `z`
+opens it for the session. The whole-file view (`o`/`O`) keeps its notes in the panel.
 
 The changed files are listed left of the diff as a folder tree. A chain of folders with
 one folder each is one row (`crates/app/src/`), and the list is as wide as its names
@@ -351,6 +389,84 @@ review started in the browser continues here and the other way round. A mark sto
 counting once its file changes. Set `PLANNOTATOR_REVIEW_PROGRESS=0` to keep marks for the
 session only. See [docs/spec-review-progress.md](docs/spec-review-progress.md).
 
+### Pick what to review
+
+`plannotator-tui review --pick`, or `p` (`pick-changes`) in a review, opens the change
+picker. Its rows never move:
+
+```
+  Uncommitted                       (no changes)
+  Unstaged                          (no changes)
+  Staged                            (no changes)
+  Branch vs origin/main         +120 −30 · 9 files   2h
+▸ a1b2c3d feat: login redirect   +12 −3 · 4 files   5m  Ada   2 unsent
+  9f8e7d6 fix: session timeout    +4 −1 · 1 file    1d  Ada
+  …the last 20 commits, newest first
+  more…
+```
+
+The branch row is there when its base (`origin/HEAD`) is known and the branch has moved
+past it. A row with nothing in it is dimmed and says `(no changes)`; `2 unsent` counts notes
+saved on that row's review and not sent yet, and `open` marks the review you came from. The
+cursor starts on the first row with changes, so when the agent has committed and the tree is
+clean, it is on that commit and the footer says `No uncommitted changes · pick a commit
+below`. Over a review, the cursor starts on that review's row. The commits show at once; the
+sizes fill in from the background, the rows on screen first, with `…` until then. At most two
+git commands run for them at a time; `r`, a choice or closing the picker stops the ones
+running, and quitting leaves no git command or index copy behind. They run off the
+terminal: one that asks for input there (a clean filter or credential helper) is stopped and
+its row says `(needs the terminal)`. Before any screen opens, git runs as before, so such a
+prompt shows and can be answered.
+
+`j`/`k`, `g`/`G` and `PageUp`/`PageDown` move, `enter` (or a click) reviews the row and
+`more…` lists 20 older commits; the wheel scrolls. `r` lists the commits and counts the
+changes again. `?` shows these keys and `q` quits. Over a review, `esc` or `p` goes back to
+it.
+
+To review several commits as one, mark the first and the last with `space` (`mark-commit`)
+and press `enter`. The marked commits show `●`, the ones between them `│`, and the footer
+says what `enter` opens (`3 commits a1b2c3d..9f8e7d6 · enter reviews them as one`). The count
+is the one the review will show, worked out in the background (`git rev-list`), so across a
+merge it can be smaller than the rows between the marks. Every commit from the oldest mark to
+the newest is in the range, so a third mark only moves an end; `space` on a marked commit
+unmarks it. With one mark, `enter` opens that commit; on `more…`, `enter` still lists older
+commits, and the marks stay, so a range can reach back past the first page. `esc` clears the
+marks before it does anything else. `r` keeps them: when new commits push a marked one down
+the list, older pages are listed until it shows again (up to 200 commits more); a marked
+commit no longer on the branch (amended or reset away) is unmarked, and the footer says so.
+Only commit rows can be marked. The review is one diff, from the oldest commit's parent (the
+empty tree for a root commit) to the newest, as `git diff <oldest>^ <newest>` shows it: a
+merge commit in the range counts as its net change. The header names it
+`3 commits a1b2c3d..9f8e7d6`, and so does the feedback sent to the agent. A range has notes of
+its own, kept apart from each of its commits and from the branch, and they come back when you
+mark the same two commits again or press `r` in the review. The picker opened over a range's
+review (`p`), or on one from the quit prompt (`esc` there), shows its two ends marked, the
+cursor on the newest, and the footer says `open: 3 commits a1b2c3d..9f8e7d6 · space changes
+the range`. Those marks only show the range: `enter` on its newest commit means the range,
+`enter` on any other row opens that row, and `esc` leaves at once. The first `space` makes
+them your marks (so you can widen or narrow the range), and then the rules above apply. When
+the oldest end is too far back to list, no mark shows and the footer says so. A range whose
+commits no longer exist in the repository does not open and says so; a commit rebased away
+usually still exists (until git prunes it), so its range still opens as it was. The oldest
+mark must come before the newest in the history: two commits from different merged branches
+are refused, and the footer says so before `enter`. A review you pick takes the delivery target, the agent `P` chose, the diff settings and
+the keys of the one before; notes you had not sent stay saved on their own review, and the
+footer says so (`2 unsent notes kept on Uncommitted`). Quitting asks first while notes are
+unsent on any review you opened this session, and names them apart from the review's own
+(`y send these to … · 1 more unsent on Commit 2efc81b (esc go to it) · n quit`); `esc` there
+opens the picker on that review. A review gone from the branch since (a commit amended away)
+is named once: its notes are kept, and quitting does not ask about them again. Choosing the row of the review you
+are in goes back to it as it was. Each row reviews exactly that diff: an empty one only says
+so, and one that cannot open (a patch over 8 MiB, say) says why and the picker stays; a
+commit gone since the list was read says to press `r`.
+
+A commit row is the diff `--commit` shows: a merge commit against its first parent. A commit
+that changes no lines (binary files, renames) shows its file count only. Unstaged and
+Uncommitted are two reviews with notes of their own, as `--unstaged` and a bare `review` are.
+A bare `review` in a repository with no commits yet still fails with `No uncommitted changes`;
+`--pick` opens the picker there anyway. `--pick` takes a folder, so a number after it is
+refused rather than read as a pull request: give a folder named only by digits as `./123`.
+
 ### Pull requests
 
 `review` with a pull request link, a number or `#123` (also `--pr PR`) reviews what GitHub
@@ -370,7 +486,59 @@ The header shows `PR #123 · title · base ← head`. `r` looks the pull request
 fetches new pushes; notes follow their lines as they do for local changes. Notes are saved
 once per pull request, whichever clone you open it from. Send goes to the agent as for any
 review, with the browser's pull request header (`# PR Review: owner/repo#123`, the title,
-the branches and the link). Nothing is posted to GitHub.
+the branches and the link).
+
+#### Posting to GitHub
+
+`ctrl+g`, or **Post to GitHub…** in the Review menu (`m`), posts your notes to the pull
+request as one GitHub review, as well as (not instead of) sending them to the agent. It is
+offered only in a pull request review; anywhere else it says why not.
+
+A summary always comes first, and nothing leaves your computer until you press `Enter`
+there (`Esc` cancels; no setting skips it). `Enter` counts only once the summary is on
+screen: a key typed before it appeared is dropped. It shows the repository and PR number,
+how many notes become inline comments, how many go into the review's body and why, what is
+skipped, and the verdict: **Comment** by default, or **Approve** or **Request changes** if
+you pick one with `h`/`l`, as the browser app offers them. Notes are laid out the way the
+browser app posts a review:
+
+- Line notes become inline comments: `RIGHT` for new lines, `LEFT` for old (removed)
+  lines, a range as `start_line` to `line`. A suggestion becomes a `suggestion` block that
+  GitHub can apply, fenced with more backticks than the code has (a suggestion on Markdown
+  can hold a fence of its own). GitHub applies suggestions to new lines only, so one on
+  removed lines (made in the browser or by Pi) goes as a plain comment with the code
+  quoted; the summary counts those.
+- A note on the whole change, a note on a file (`**path:** text`), and a line note that is
+  outdated or whose lines the diff no longer shows (quoted with the code it was made on) go
+  in the review body. The browser posts file notes as file-level threads, which takes
+  several requests; here they go in the body, in the browser's own fallback shape, so a post
+  is always one request.
+- A note outside the diff (made in the whole file) is never inline: it goes at the end of
+  the body under **Comments outside the diff**, with its code quoted and a link to the lines.
+
+The review is created with one `gh api` request (`POST
+repos/OWNER/REPO/pulls/N/reviews`) under your `gh` login; no token passes through
+plannotator-tui. GitHub takes all of it or none of it. Comments are anchored to the commit
+you reviewed (the one the diff was fetched at). If the pull request has new commits since,
+the summary says so, and `r` reloads it first if you want to review those. It also says
+when the pull request is closed or merged; GitHub still takes a review then, and it names
+any note longer than GitHub takes (65,536 characters), or the kind of notes that make the
+review body too long, so you can shorten them before you post.
+
+Checking the pull request and posting run in the background, so the screen never freezes:
+the summary says what it waits for, and `gh` is stopped after a minute. A post GitHub
+refused posts nothing and says why in the summary: `gh` not logged in, no permission, the
+reviewed commit force-pushed away, GitHub's rate limit, no connection, or a comment GitHub
+would not place (the summary lists where each inline comment was). A post whose answer
+never came back (no answer within the minute, a connection lost on the way, a gateway
+error) may have been posted: the summary says so and asks you to check the pull request
+before you post again.
+
+After a post, the footer shows the review's link, and the rail and the notes drawn in the
+diff mark the notes **posted**, a state of its own beside **sent**: a note can be both.
+Posted marks are saved with the notes, and a later post carries only notes that are new or
+edited since. An edited note is
+posted again as a new comment (the summary says how many); the earlier one stays on GitHub.
 
 A Pi session can leave notes on the diff too (see [Pi](#pi)). Notes are saved with the
 other annotations, one record per repository and scope. Code review is not available on
@@ -406,11 +574,14 @@ code block. Send goes to the agent in that pane, as it does for a reply; a pane 
 copies instead. `--print` writes the document to stdout instead of opening a pane. Herdr
 Annotate ships it as the `annotate.terminal` action with no default key.
 
-`plannotator-tui herdr review [--staged | --base REF | --commit SHA | PR]` opens a [code
-review](#code-review) of the focused pane's git repository (else the workspace's folder) in a
-pane. Send goes to the agent in that pane. A folder that is not in a repository, or has no
-changes to review, fails before any pane opens. The development manifest has it as the
-`review` action with no default key, on macOS and Linux.
+`plannotator-tui herdr review [--staged | --unstaged | --base REF | --commit SHA | PR | --pick] [--gate]`
+opens a [code review](#code-review) of the focused pane's git repository (else the
+workspace's folder) in a pane. Send goes to the agent in that pane. A folder that is not in a
+repository, or a scope you named with no changes to review, fails before any pane opens; with
+no scope and nothing to review, the pane opens the [change picker](#pick-what-to-review).
+`--pick` opens the picker straight away: the launcher only checks the folder is in a
+repository. The development manifest has them as the `review` and `review-pick` actions with
+no default key, on macOS and Linux (Herdr manifests cannot declare keys; bind one in Herdr).
 
 A Claude Code session is looked up in `CLAUDE_CONFIG_DIR`, else `~/.claude`. An agent's own
 `CLAUDE_CONFIG_DIR` doesn't reach a pane Herdr opens, so if you run several profiles, list
@@ -524,6 +695,34 @@ A rail you left open shows from the start in the code review, notes or not, and 
 note there never opens or closes it. In a document, with `when-notes`, a rail remembered
 open still waits for the first note before it takes any columns.
 
+A block is what `j`/`k` move between and `c`, `a`, `d` and `x` act on. As in the browser
+app, that is a heading, a paragraph, a code block, a quote or a table, each item of a list,
+and each term of a definition list with its definitions. An item keeps the lists nested in
+it, unless `lists = "nested"` cuts those into their items too, as the browser app does. A
+list is drawn the same whether its items are blocks or not, row for row. `x`, the
+notes rail and the image keys find a note on every block it covers, so a note made on a
+whole list by 0.14 or earlier is still on each of its items. `[ui.blocks]` sets, per kind,
+whether it is `split` into its items or kept `whole`:
+
+```toml
+[ui.blocks]
+lists = "split"         # or "whole", or "nested": each item of a nested list too
+quotes = "whole"        # or "split": each paragraph, list or code block in a quote
+definitions = "split"   # or "whole"
+tables = "whole"        # or "split": the header and each row below it
+```
+
+A table split into rows still draws as one, with its columns fitted to all its rows, and a
+note made on the whole table is on each of its rows.
+
+`J` joins the list, quote, definition list or table the selected block is part of into one
+block, and `K` splits it into its items, whatever `[ui.blocks]` says for its kind: a list
+into its nested items too when `lists = "nested"`. The cut changes neither the drawing nor
+the notes, and lasts until you close the file: quit, or open another file in a folder review.
+It follows its block when the file changes and you reload, wherever the block moves, and is
+dropped once the block's own text changes. Blocks with the very same text are told apart
+only by their order.
+
 A mouse selection is copied to the clipboard when you release the button, in a document and
 in the code review (the selected lines' code). To leave the clipboard alone, as with Herdr's
 `ui.copy_on_select = false`, turn it off and press `y` on the selection when you want a copy:
@@ -543,6 +742,7 @@ file without the table opens diffs as before:
 layout = "auto"         # auto (split in a terminal 141 columns wide or more; default) | split | unified
 split_ratio = 0.5       # the old side's share of a split row, 0.1 to 0.9; the new side gets the rest
 wrap = false            # wrap long lines instead of scrolling them sideways
+notes = "panel"         # panel (the notes panel only; default) | inline (boxes in the diff) | both
 line_numbers = true     # line numbers in the gutter; off keeps the +/- signs
 theme = "auto"          # the diff's colours: auto (follow [ui] theme, default) | dark | light
 background = "terminal" # terminal (the terminal's own background, default) | theme (the diff theme's)
@@ -620,7 +820,7 @@ line-start = ["^", "Home"]
 An entry replaces that action's keys and leaves every other action at its default; `[]`
 unbinds it. A key is one character (`G` is Shift+g), `ctrl+<character>`, or one of `Up`,
 `Down`, `Left`, `Right`, `Home`, `End`, `PageUp`, `PageDown`, `Enter`, `Esc`, `Tab`,
-`Delete`, `Backspace`. An action keeps its meaning everywhere it applies, so `down` moves
+`Delete`, `Backspace`, `Space`. An action keeps its meaning everywhere it applies, so `down` moves
 down in the document, the tree, the notes and every picker. A key bound to two actions that
 are live at the same time is an error that names both, and the hints at the bottom of the
 screen show your keys. `plannotator-tui config` prints every action with its keys. An action
@@ -638,12 +838,15 @@ added in a later release leaves its default key to whatever your file already bo
 | `quit` `interrupt` | `q` `ctrl+c` | quit |
 | `cycle-focus` | `Tab` | tree · document · notes |
 | `send` `send-and-close` | `E` `S` | send; send and close a reply review |
-| `approve` | `A` | approve a gated review (`--gate`) |
+| `approve` | `A` | approve a gated review (`--gate`), a document's or a diff's |
 | `toggle-tree` `reload` `pick-message` | `t` `r` `p` | show/hide the tree; reload; choose another reply |
 | `open-in-editor` | `o` | edit the open file in `$VISUAL` or `$EDITOR`, then reload it |
 | `quick-open` | `ctrl+p` | find a file by name in a folder review |
 | `review-menu` | `m` | the Review menu |
 | `pick-target` | `P` | choose the agent Send goes to (see [Choosing the agent](#choosing-the-agent)) |
+| `show-screen` | `s` | on the page for a session with no reply yet (see [Agent replies](#agent-replies)): the agent pane's recent output instead |
+| `pick-changes` | `p` | code review: [pick what to review](#pick-what-to-review); in the picker, back to the review |
+| `mark-commit` | `Space` | change picker: mark a commit or unmark it; `enter` then reviews the commits from the first mark to the last as one |
 | `resend-all` `finish-review` `undo-finish` `archive` | `R` `F` `U` `H` | file and folder review actions |
 | `toggle-hidden` | `.` | show/hide dot-prefixed entries in the tree |
 | `edit` `remove` | `e` `x`, `Delete` | the selected note |
@@ -651,6 +854,7 @@ added in a later release leaves its default key to whatever your file already bo
 | `visual` `visual-line` `move-cursor` | `v` `V` `i` | select with the cursor, or whole rows; move it first. During a selection the other key switches its shape |
 | `comment` `clear-block` | `c` `x` | on the block; clear its annotations |
 | `clear-all` | `X` | every annotation on the document, after `yes` |
+| `join-block` `split-block` | `J` `K` | make the list, quote, definition list or table the block is part of one block; or split it into its items as `[ui.blocks]` splits one; until you close the file |
 | `looks-good` `delete` | `a` `d` | toolbar, with `comment`; also on the selected block, row or item, unless another document action has the key |
 | `copy` | `y` | copy the selection waiting in the toolbar |
 | `copy-lines` | `y` | code review: copy the selected lines; a config that sets only `copy` gives its keys to this too |
@@ -663,6 +867,7 @@ added in a later release leaves its default key to whatever your file already bo
 | `thread` `resolve` | `ctrl+t` `ctrl+r` | in the notes, with a session attached: make a comment a thread or retry its turn; resolve or unresolve it |
 | `suggest` `file-comment` | `s` `C` | code review: suggest code for the lines; a note on the whole file |
 | `change-comment` | `M` | code review: a note on the whole change |
+| `post-to-github` | `ctrl+g` | code review of a pull request: post the notes to it as one GitHub review, after a summary |
 | `next-hunk` `previous-hunk` `next-file` `previous-file` | `]` `[` `n` `N` | code review: move by hunk or file |
 | `toggle-layout` `toggle-wrap` `toggle-files` | `u` `w` `f` | code review: split or unified view; wrap; open the file list and move to it, or close it from there |
 | `toggle-whitespace` | `W` | code review: hide changes that only touch whitespace (`git diff -w`), or show them again |
@@ -716,6 +921,7 @@ Run it again after upgrading plannotator-tui. `--dry-run` says what it would wri
 | `Shift+Cmd+O` | `annotate_last` | the agent's recent replies |
 | `Alt+Shift+Cmd+O` | `annotate_newest` | the agent's newest reply, with no picker |
 | `Ctrl+Cmd+O` | `annotate_open` | the pane's folder, with a file tree |
+| `Ctrl+Cmd+P` | `annotate_review_pick` | the [change picker](#pick-what-to-review) for the pane's repository |
 | | `annotate_gate` | the pane's folder, with **Approve** (`A`) |
 | | `annotate_terminal` | the pane's recent output |
 | | `annotate_find` | the newest `.md` file the pane's output names |
@@ -727,9 +933,14 @@ Rex for Mac binds none of these keys by default. Change or add keys, or bind non
 require("plannotator.annotate").setup{
   placement = "split",                       -- tab | split | popup; default: [rex] placement, else tab
   keys = { annotate_gate = "ctrl+cmd+a", annotate_last = false },
+  -- annotate_review_pick = false leaves Ctrl+Cmd+P alone;
   -- keys = false binds none; the actions stay in the palette
 }
 ```
+
+A key you give any action in `keys` takes it from the default that had it: with
+`annotate_gate = "ctrl+cmd+p"`, Ctrl+Cmd+P opens the gate and the picker gets no key. A key
+you bind yourself with `rex.bind` wins when that line comes after `setup{}`.
 
 A review opens full size in a tab of its own, as Herdr's overlay does. It can open instead in
 a split to the right of the pane, so the agent stays in view, or in a floating popup over the
@@ -747,6 +958,13 @@ its tab and plannotator-tui shows the pane it was opened from again, unless you 
 another tab by then. Earlier releases opened a split by default; set `placement = "split"` to
 keep that.
 
+While a review is open it reports itself waiting on you with Rex's [Program Status
+Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501), so Rex marks
+its tab while you are looking elsewhere. When the review ends, it takes the mark away. The
+change picker on its own reports nothing. Only a terminal that the review draws on directly
+gets the report: tmux and Herdr do not pass it on. Terminals that do not know OSC 7501 ignore
+it.
+
 Everything goes through the Rex server, so the app's Remote Control setting can stay off.
 
 ### Launchers
@@ -758,7 +976,7 @@ plannotator-tui rex last [--newest]         # the agent's replies
 plannotator-tui rex open [file.md | folder] # a document, or the pane's folder
 plannotator-tui rex terminal [--lines N]    # the pane's recent output; --print writes it out
 plannotator-tui rex find [--lines N]        # the newest .md file the pane's output names
-plannotator-tui rex review [--staged | --base REF | --commit SHA | PR] # a code review of the pane's repository
+plannotator-tui rex review [--staged | --unstaged | --base REF | --commit SHA | PR | --pick] [--gate] # a code review of the pane's repository
 ```
 
 The pane is `--block <id>`, else `REX_BLOCK`, so an agent that runs a launcher in its own
@@ -767,7 +985,8 @@ config. `--paste` puts the feedback in the agent's prompt without pressing Enter
 agent's pane, so you can edit it first; the header says `claude prompt in a1d6db`.
 `rex open --gate [--result-file <path>]` adds Approve for a sign-off, as `herdr open --gate` does.
 `rex review` reviews the git repository of the pane's folder, as `herdr review` does: a folder
-that is not in a repository, or has no changes to review, fails before any split opens. Code
+that is not in a repository, or a scope you named with no changes to review, fails before any
+split opens, and `--pick` (or no scope with nothing to review) opens the change picker. Code
 review is not available on Windows yet.
 
 Send goes to the agent in the pane the review was opened from, with no question asked. `P`
@@ -796,7 +1015,7 @@ plannotator-tui is started by a command rather than a manifest. Run it in an hc 
 plannotator-tui hc last [--newest] [--session <transcript>]   # the agent's replies
 plannotator-tui hc open [file.md | folder]                    # a document, or the terminal's folder
 plannotator-tui hc open plan.md --gate [--result-file <path>] # adds Approve, as `herdr open --gate`
-plannotator-tui hc review [--staged | --base REF | --commit SHA | PR] # a code review of the terminal's repository
+plannotator-tui hc review [--staged | --unstaged | --base REF | --commit SHA | PR | --pick] [--gate] # a code review of the terminal's repository
 ```
 
 Each starts plannotator-tui in a terminal of its own, `annotate-<terminal>`, and shows it in
@@ -810,7 +1029,8 @@ review starts anyway and cannot know your colours: the launcher prints herdr-app
 `hc attach` command. Set `[ui] theme` for that case. The terminal is removed when the review
 ends, and hc does not type a note about it into the agent's prompt. One review per terminal at a
 time. `hc review` reviews the git repository of the terminal's folder, as `herdr review` does: a
-folder that is not in a repository, or has no changes to review, fails before any terminal starts.
+folder that is not in a repository, or a scope you named with no changes to review, fails before
+any terminal starts, and `--pick` (or no scope with nothing to review) opens the change picker.
 
 The terminal is `--terminal <t>` (an address or a name), else `HC_TERMINAL_ID`, so an agent that
 runs a launcher in its own terminal reviews itself; that is how it hands you a plan. The header
@@ -889,6 +1109,13 @@ Then:
 - **Notes from Pi:** Pi gets a `plannotator_tui_note` tool. It quotes text from a file you
   have open, optionally with a line number, and its note shows up beside that text marked
   `pi · <session name>`. The note is sent with the rest of your review.
+- **Review from Pi:** `/plannotator-review` runs `plannotator-tui review --pick` in Pi's own
+  terminal. Pi's screen steps aside, you [pick what to review](#pick-what-to-review) in the
+  session's folder, and Send goes back to that session; Pi's screen returns when the review
+  quits, also when Pi is told to end while the review runs (the review ends with it). If the
+  review cannot find that Pi session when you Send, it says so and copies the feedback
+  instead of sending it to any other pane.
+  `PLANNOTATOR_TUI_BIN` names the binary, else `plannotator-tui` on `PATH`.
 - `plannotator-tui pi list` lists the sessions; `plannotator-tui pi send --session <id or name>`
   sends stdin to one.
 
@@ -936,8 +1163,10 @@ names it by its first word: `Send 3 new ▸ cmd · tmux (E)`.
   leaves running in the background (`cmd &`) does not hold the review up.
 - **Where it sits:** a target that a Herdr, Rex or herdr-core launcher named for this review
   comes first, because it names one agent for one review. The command replaces the clipboard
-  everywhere else. A gated review (`--gate`) with no launcher still gives its decision to
-  whoever ran it, and `P` can still switch Send to another agent.
+  everywhere else. A gated document review (`--gate`) with no launcher still gives its
+  decision to whoever ran it, and `P` can still switch Send to another agent. A gated code
+  review (`review --gate`) sends its approval to the command, as it sends notes; only with no
+  command does it print the approval for whoever ran it.
 
 For Pi, `plannotator-tui pi send` is already such a command (see [Pi](#pi)):
 
@@ -972,6 +1201,16 @@ started after `herdr integration install claude`; a session that was already run
 integration was installed reports none. Without an id, `last` shows the newest transcript for
 the folder, which is a guess when several sessions share one directory, and says so in the
 status line.
+
+Inside Herdr, a session that is known exactly but has not replied at all yet opens a short page
+that says so, with the transcript in the status line. This happens right after Pi's `/new`,
+before Pi writes the transcript, and while the session's first turn has only tool calls. Press
+`s` (`show-screen`) on that page to see the pane's recent output instead; notes left on the page
+must be sent or removed first. A session that replied before but has no reply in its current
+Codex turn or Pi branch is not new, so it is treated like the other failures. Any other failure
+inside Herdr (no transcript found, or one that cannot be read) shows the pane's recent output at
+once, with the reason in the status line. Outside Herdr, both are errors, and `--print` writes
+nothing and exits 0, as always.
 
 ## Threads
 

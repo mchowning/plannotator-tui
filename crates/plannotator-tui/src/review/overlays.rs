@@ -13,6 +13,9 @@ use crate::keys::Action;
 use crate::theme::palette;
 use crate::ui::hints;
 
+/// The key help's row for `M` and `ctrl+g`.
+const CHANGE_AND_POST: &str = "comment on the whole change / post the notes to the PR on GitHub";
+
 impl Screen {
     pub(super) fn draw_menu(&mut self, frame: &mut Frame, cursor: usize) {
         let area = frame.area();
@@ -22,11 +25,12 @@ impl Screen {
             .map(|row| {
                 let label = match row {
                     MenuRow::ChangeComment => "Comment on the whole change".to_owned(),
+                    MenuRow::PostToGithub => self.post_menu_label(),
                     MenuRow::ResendAll => {
                         format!("Resend all \u{b7} {} notes", self.store.annotations().len())
                     }
                     MenuRow::Finish => format!("Finish review \u{b7} archive {sent} sent"),
-                    MenuRow::Undo => "Undo finish".to_owned(),
+                    MenuRow::Undo => self.undo_label().to_owned(),
                 };
                 format!(" {}  {label} ", self.keys.hint(row.binding()))
             })
@@ -82,12 +86,17 @@ impl Screen {
                     (key(&[Action::ToggleNotes]), "hide the notes, or show them again"),
                     (key(&[Action::Send]), "send new and edited notes"),
                     (key(&[Action::SendAndClose]), "send and close"),
-                    (key(&[Action::ChangeComment]), "comment on the whole change"),
+                    (if self.gate { self.approve_hint() } else { String::new() }, "approve and close"),
+                    (key(&[Action::ChangeComment, Action::PostToGithub]), CHANGE_AND_POST),
                     (
-                        key(&[Action::ReviewMenu]),
-                        "review menu: whole-change comment, resend all, finish, undo",
+                        key(&[Action::ReviewMenu, Action::UndoFinish]),
+                        "review menu: comment, post, resend, finish / undo a finish or a removal",
                     ),
                     (key(&[Action::PickTarget]), "choose the agent Send goes to"),
+                    (
+                        key(&[Action::PickChanges]),
+                        "pick what to review: uncommitted, unstaged, staged, a commit",
+                    ),
                     (
                         key(&[Action::Reload]),
                         "reload the diff (the footer says when it changed); notes follow",
@@ -114,6 +123,10 @@ impl Screen {
                     (key(&[Action::Comment]), "comment on the selection or line"),
                     (key(&[Action::Suggest]), "suggest code for new lines"),
                     (key(&[Action::FileComment]), "comment on the file"),
+                ]
+                .into_iter()
+                .chain(self.box_help())
+                .chain([
                     (key(&[Action::WholeFile]), "the whole file as it is now, at this line"),
                     (key(&[Action::WholeBase]), "the whole file before the change (base)"),
                     (key(&[Action::GoToDefinition]), "go to the definition of a word on the line"),
@@ -136,7 +149,8 @@ impl Screen {
                     ),
                     (key(&[Action::HideViewed]), "hide viewed files, or show them again"),
                     (key(&[Action::NarrowFiles, Action::WidenFiles]), "narrow / widen the file list"),
-                ],
+                ])
+                .collect(),
             ),
             (
                 "file list",

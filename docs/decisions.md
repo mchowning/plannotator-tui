@@ -371,13 +371,30 @@ branch `beta`, `packages/cli`) keeps the same data directory and, on the standar
 `time_updated`, `time_archived`) and `session_message` (`type` is the role, `seq` the order,
 `data` the payload; an assistant's text is `content[].type == "text"`, a user's is `text`;
 `synthetic`, `system`, `skill`, `shell`, `compaction` and the `*-switched` rows are not
-rendered). There is no `part` table. Other channels use `opencode-<channel>.db` beside it
-(`packages/cli/src/server-process.ts`). After the v1 migration both table families hold data,
+rendered). This version has no part table; 2.4 adds one (below). Other channels use
+`opencode-<channel>.db` beside it (`packages/cli/src/server-process.ts`). After the v1 migration both table families hold data,
 so the reader now considers every `opencode*.db` in the data dir and both schemas, and picks
 the newest top-level unarchived session for the cwd across all of them; a `--session-id` is
 looked up in whichever table holds it. Verified against the `beta` source
 (`packages/core/src/session/sql.ts`, `packages/schema/src/session-message.ts`,
 `packages/util/src/global-roots.ts`) and a mixed-schema fixture reproducing the report.
+
+**OpenCode 2.4** (2026-11-25, plannotator-tui#209, #203). OpenCode 2.4 (migration
+`20261029002625_session_part`) writes each part of an assistant message as its own
+`session_part` row (`message_id`, `session_id`, `ordinal`, `type`, `data`) and leaves
+`session_message.data.content` empty, so the reader found no recent replies. A session
+resumed under 2.4 holds both shapes. A reply's text is its inline `content[]` text when it has
+any, else its `text` parts in `ordinal` order, so no reply is listed twice; `reasoning`,
+`tool` and `step` parts, and parts flagged `synthetic` or `ignored`, are not reply text. The
+shape is decided per reply, not by `session_v2.version`, which a resumed session keeps.
+OpenCode's own reader (`withParts` in `packages/core/src/session/history.ts`) shows the parts
+and then any inline content; both exist only when an older build wrote to a message 2.4 had
+split. A database without `session_part` reads as before, and the part query is prepared on
+the first reply that needs it, so a session whose replies are all inline never depends on that
+table's columns. A part row that will not parse fails the read and names the session, message
+and database: it was selected for that reply, so skipping it would drop text silently.
+Verified against the `dev` source (the migration, `packages/core/src/session/sql.ts`,
+`history.ts`, `projector.ts`) and a synthetic 2.4 database.
 
 **Command Code** (2026-10-27, plannotator-tui#106). Command Code writes pi's session format:
 a `session` header with the `cwd`, then `id`/`parentId` entries (`message`, `session_info`,
@@ -419,18 +436,42 @@ the sample in herdr-annotate#70. The `presence/<id>.lock` files outlive their se
 not used.
 
 
-## 15. The cursor can roam before selecting (2026-09-18)
+## 15. The cursor can roam before selecting, and list items are blocks (2026-09-18, 2026-12-01)
 
 Keyboard selection always anchored at the selected block's first row, because block mode
 had no row movement: commenting on the seventh bullet of a list meant the mouse. `i` now
 enters roaming: the visual-mode motions move the cursor with nothing selected, `v` anchors
 there, `Esc` (or any block key) returns to block mode.
 
-Two alternatives were rejected. A vim-style `o` that swaps anchor and head inside visual
-mode still forces the selection to start at the top and be shrunk from below. Splitting a
-top-level list into one block per item was built and dropped: it made `j`/`k` + `c` reach a
-bullet directly, but changed rendering (a block gap between every bullet) and the block
-model for everyone, when roaming already reaches any line.
+A vim-style `o` that swaps anchor and head inside visual mode was rejected: it still forces
+the selection to start at the top and be shrunk from below.
+
+Splitting a top-level list into one block per item was first built here and dropped, because
+it changed rendering (a gap row between every bullet). It came back on 2026-12-01 as the
+default, with rendering unchanged:
+
+- **Each item of a top-level list and each term of a definition list is a block.** `j`/`k`
+  step to the next bullet and `c`, `a`, `d` and `x` act on one, as in Plannotator, where a
+  list item is a block of its own. An item keeps the lists nested in it, and a quote stays
+  one block by default. `[ui.blocks]` keeps any kind whole; `--blocks` and
+  `--annotate-block` always use the default, so their indices after a list differ from 0.14.
+- **Rendering is row for row what the whole list draws.** The renderer starts every item on
+  the line after the one before, tight or loose, so items have no gap row between them; an
+  item whose last code block the next item follows keeps the blank row the closing fence
+  leaves; an item of a loose list is drawn loose, though alone it may read as a tight list
+  of one; an ordered item keeps its number in the list. A test compares split and whole
+  output, rows, styles and source cells, over tight, loose and nested lists, code, a table
+  or HTML in an item, ordered and task lists, definition lists and a list in a quote.
+- **`lists = "nested"` cuts the lists in items too.** The whole list is rendered once and
+  its lines dealt out to the items by the source they show; a line that shows none, such
+  as an empty item's bullet, goes with the item it was drawn for, so an empty item owns its
+  bullet row. A nested item starts on its marker's line, wherever the parser opens it.
+- **Saved notes don't move or go missing.** A note's block hint is still the index of the
+  top-level block, whatever the cut. `x`, the rail's highlight and the image keys match a
+  note to every block it covers, not only the block its range starts in, so a note made on
+  a whole list before is found from each of its items.
+
+Roaming stays: it reaches any line, inside an item or a nested list too.
 
 ## 16. Images on a note are local paths under `plannotator_tui` (2026-10-27)
 
@@ -488,3 +529,109 @@ result path first so a taken name fails before anyone reviews.
 
 `approve` is a new rebindable action. Its default key yields when a config already gives
 `A` to an action that is live at the same time, so a config that loaded before still loads.
+
+## 18. Approve in the code review (2026-12-02)
+
+A code review that an agent waits on had no way to say "approved": quitting reads as closed,
+and Send carries notes. `review --gate` (and `herdr review`, `rex review`, `hc review`, which
+hand it to the pane) adds the same Approve as decision 17: `A`, rebindable as `approve`, and a
+header button before Send. It delivers Plannotator's code review wording, not annotate's:
+`DEFAULT_REVIEW_APPROVED_PROMPT`, or `DEFAULT_REVIEW_APPROVED_WITH_NOTES_PROMPT` when unsent
+notes ride along (`composeReviewApprovedMessage` in `packages/shared/prompts.ts`). The archive
+records `lgtm` or `approved-with-notes`, as the browser's code review does
+(`packages/server/review.ts`). The notes it carries count as sent. They are Send's feedback,
+`Review directory:` line included, without the review suffix that asks the agent to discuss
+findings before changing code: the browser adds that suffix only when the review is not
+approved (`apps/hook/server/review-output.ts`). The archive gets them the same way.
+
+Approve goes where Send goes, through the same agent picker when nothing named a target and an
+agent is within reach, so the two buttons never disagree about the agent. Where Send would fall
+back to the clipboard, Approve copies nothing (a gate never does, decision 17): the approval is
+for whoever ran the review, printed on stdout once the screen is restored, exit 0, as a gated
+document review prints its plaintext decision. The picker's first row says so. Notes left
+unsent on another scope this session showed are named first, as quitting names them.
+
+Approve sits before Send in both reviews, and the document review moved its button off the edge to match. Send keeps the edge, where it has been in every review. On a narrow code review header Approve gives way after every chip but `no ws`.
+
+`approve` is in no code review key context: a key given to it never takes one from a code
+review action, and a gated review keeps only the `approve` keys they leave free.
+
+Where it differs from decision 17, and why:
+
+- Send does not end a gated code review. The diff moves as the agent answers notes, and the
+  review follows it. Ending on each send would make the person reopen it every round. The
+  agent reads the approval from the delivered message, so nothing waits on the pane's exit.
+- No `--json`, `--require-approval` or `--result-file`. The code review draws on the terminal,
+  so stdout is a terminal (it refuses to start otherwise), and a launcher's pane delivers to
+  its agent. A pane opened where no agent is has nobody waiting: its approval is archived and
+  printed into the pane as it closes. These can come when a caller needs them.
+- Quitting delivers, prints and archives nothing, where decision 17 (and the browser's code
+  review) archives `dismissed`. Send keeps a gated code review open, so a quit after sends is
+  not "closed without feedback". Telling the two apart needs a rule no caller has asked for.
+
+## 19. A review tells the terminal it waits on the person (2026-12-02)
+
+A review in a tab out of sight waits without a sign. Rex's Program Status Protocol (OSC 7501,
+<https://www.superlogical.com/rex/docs/build/program-status>) lets a program tell its terminal
+what it is doing, and Rex marks the tab. Both reviews now use it
+(`crates/plannotator-tui/src/program_status.rs`).
+
+What is reported, and when:
+
+- While a review is open, `state=blocked:kind=permission`, with a line that says what for:
+  `Review a.md`, `Review 3 files · Uncommitted`. Under `--gate`, in either review, the line
+  says `Approve` instead. A report goes out only when the line changes.
+- When the review ends, `state=clear`, whatever it sent or approved, and whether the loop
+  ended normally or a panic unwound it.
+- When the event loop fails, `state=error` with the error, in place of the clear. A panic
+  reports `error` too. The spec keeps `error` after the process exits, so the person sees it.
+
+To whom: every report carries `id=plannotator` (and `app=plannotator`), so it goes to a record
+of its own, a child of the root record. A program that runs the review in its own terminal, as
+Pi does, keeps the root record for itself, and the review never touches it. The clear always
+carries the id: a clear without one removes every record on the terminal.
+
+The report is written only when stdout is a terminal, between frames. tmux and Herdr do not
+pass OSC 7501 on, so a review inside them reports nothing that reaches Rex. Terminals that do
+not know the sequence ignore it.
+
+Every open review is flagged, gated or not: an open review is the person's turn, and an agent
+behind it usually waits for the result. The change picker on its own is not flagged, and reports
+nothing: no review is open yet, and the person is choosing what to review. The picker over an
+open review keeps the review's mark.
+
+The mark is cleared at the end, not left as `done` or `idle`. The spec drops `blocked` when the
+process at the prompt exits. Under Pi that process is Pi, which goes on running, so the mark
+would stay. A `done` would stay as well, and mark a tab for a review the person has already
+finished.
+
+## 20. A session with no reply yet is a page, not the screen (2026-12-03)
+
+Inside Herdr, `last` shows the agent pane's recent output when it cannot open a reply
+(`locate::screen_fallback`), with the reason in the status line. Right after Pi's `/new` that
+was the usual result: Herdr names the new transcript at once, Pi writes it only with the first
+message, and a first turn of tool calls has no reply text. Annotate opened on the raw terminal.
+
+A session that is known exactly and has nothing to show yet is now its own case
+(`locate::NoReplyYet`), not an error read as text. It applies when the transcript was named
+for a named host and is not there yet, or when the transcript of an exact session (a path,
+an exact id, a pid's registered session) holds no assistant text anywhere. Inside Herdr it
+opens a transient page, `<host> · no reply yet`, that says so, with that reason (the
+transcript, missing or empty) in the status line so a wrong or stale path shows. When the
+pane can be read, `s` (`show-screen`, rebindable, a late action so older configs keep their
+`s`) puts the pane's recent output in place of the page, the same document the fallback
+shows. Notes on the page that are not sent yet keep it open: `s` asks to send or remove them
+first rather than drop them.
+
+"Anywhere" matters because some readers return less than the whole session. Codex reads only
+the active turn, and Pi, Oh My Pi and Command Code read only the branch the session stands
+on. A turn or branch with no reply in a session that has replied before is not a new session,
+so the reader reports the plain "no assistant messages yet" error and the screen fallback
+applies (`codex::has_reply`, `pi::has_reply`). The other readers already cover the whole
+session: Claude Code falls back to file order when its branch has no reply, and Copilot,
+Droid, Antigravity, Hermes and OpenCode read every message.
+
+Unchanged: every other failure shows the screen with the reason, as before; outside Herdr
+both cases are errors; `--print` prints nothing and exits 0. Hermes and OpenCode name a shared
+database, so a missing one stays an error. The page is an ordinary transient document: notes
+on it are possible and Send would send them, as on a folder's placeholder page.

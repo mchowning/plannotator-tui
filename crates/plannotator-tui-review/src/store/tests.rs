@@ -119,6 +119,36 @@ fn sends_cover_notes_until_they_are_edited_across_reloads() {
 }
 
 #[test]
+fn posts_are_their_own_state_beside_sends_and_survive_a_restart() {
+    let f = Fixture::new("posted");
+    let mut store = f.load();
+    let a = add(&mut store, "a");
+    let b = add(&mut store, "b");
+    let url = "https://github.com/o/app/pull/7#pullrequestreview-1";
+    store.record_post(url, "1a2b3c", &[a.clone(), b.clone()]).expect("records");
+    let mut store = f.load();
+    let (first, second) = (&store.annotations()[0], &store.annotations()[1]);
+    assert!(store.is_posted(first) && store.is_posted(second), "the post survives a restart");
+    assert!(store.is_pending(first), "posting is not sending");
+    assert_eq!(store.posts()[0].url, url);
+    assert_eq!(store.posts()[0].commit_id, "1a2b3c");
+    // An edit in the same millisecond as the post still counts: posted before, not now.
+    store
+        .edit(&b, |n| {
+            n.text = Some("b2".into());
+            true
+        })
+        .expect("edits");
+    let store = f.load();
+    let (first, second) = (&store.annotations()[0], &store.annotations()[1]);
+    assert!(store.is_posted(first));
+    assert!(!store.is_posted(second) && store.was_posted(second));
+    let json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(store.path()).expect("written")).expect("JSON");
+    assert_eq!(json["posted"][0]["annotationIds"], serde_json::json!([a, b]));
+}
+
+#[test]
 fn a_send_is_never_dated_before_the_edits_it_covers() {
     let f = Fixture::new("future");
     let mut store = f.load();
@@ -129,6 +159,31 @@ fn a_send_is_never_dated_before_the_edits_it_covers() {
     store.record_delivery("agent", std::slice::from_ref(&id)).expect("records");
     assert!(store.all_delivered());
     assert_eq!(parse_millis(&store.deliveries()[0].at), store.annotations()[0].plannotator_tui.updated_at);
+}
+
+#[test]
+fn a_taken_note_goes_back_where_it_was_as_sent_as_it_was() {
+    let f = Fixture::new("take");
+    let mut store = f.load();
+    let ids = [add(&mut store, "a"), add(&mut store, "b"), add(&mut store, "c")];
+    let [a, b, c] = ids.clone();
+    store.record_delivery("agent", std::slice::from_ref(&b)).expect("records");
+    let (index, taken) = store.take(&b).expect("saves").expect("there");
+    assert_eq!((index, taken.id.as_str()), (1, b.as_str()));
+    assert!(store.take(&b).expect("saves").is_none(), "gone");
+    let mut store = f.load();
+    assert_eq!(store.annotations().len(), 2, "the removal was saved");
+    assert!(store.put_back(index, taken.clone()).expect("saves"));
+    let ids_now: Vec<&str> = store.annotations().iter().map(|n| n.id.as_str()).collect();
+    assert_eq!(ids_now, [a.as_str(), b.as_str(), c.as_str()]);
+    assert!(!store.is_pending(&store.annotations()[1]), "still sent");
+    assert!(!store.put_back(index, taken).expect("no-op"), "never twice");
+    assert_eq!(f.load().annotations().len(), 3, "and saved");
+    // Fewer notes left than its place: it goes last.
+    let (index, last) = store.take(&c).expect("saves").expect("there");
+    store.take(&a).expect("saves");
+    assert!(store.put_back(index, last).expect("saves"));
+    assert_eq!(store.annotations().last().map(|n| n.id.clone()), Some(c));
 }
 
 #[test]
@@ -190,6 +245,20 @@ fn a_failed_save_leaves_the_store_as_it_was() {
     let err = store.add(note("lost?")).expect_err("cannot save");
     assert!(matches!(err, Error::Io { action: "creating", .. }), "{err}");
     assert!(store.annotations().is_empty(), "memory follows disk");
+}
+
+#[test]
+fn a_post_stays_recorded_in_memory_when_it_cannot_be_saved() {
+    let f = Fixture::new("post-fail");
+    let mut store = f.load();
+    store.add(note("posted")).expect("adds");
+    let id = store.annotations()[0].id.clone();
+    let path = store.path().to_path_buf();
+    // A directory where the temporary file goes: writing it fails.
+    std::fs::create_dir_all(path.with_extension("json.tmp")).expect("blocker");
+    let err = store.record_post("https://github.com/o/r/pull/1#pullrequestreview-1", "abc", &[id]);
+    assert!(err.is_err(), "the failed save is reported");
+    assert!(store.is_posted(&store.annotations()[0]), "the review exists on GitHub: not posted twice");
 }
 
 #[test]

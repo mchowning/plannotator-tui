@@ -8,6 +8,7 @@ use ratatui::crossterm::event::{Event, KeyEvent, KeyEventKind, MouseButton, Mous
 use ratatui::layout::{Position, Rect};
 
 use super::diff::Diff;
+use super::send::PickThen;
 use super::whole::Version;
 use super::{Focus, Mode, Screen};
 use crate::keys::{self, Action};
@@ -18,18 +19,20 @@ use crate::ui::compose::{self, ComposeAction};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MenuRow {
     ChangeComment,
+    PostToGithub,
     ResendAll,
     Finish,
     Undo,
 }
 
-pub(super) const MENU: [MenuRow; 4] =
-    [MenuRow::ChangeComment, MenuRow::ResendAll, MenuRow::Finish, MenuRow::Undo];
+pub(super) const MENU: [MenuRow; 5] =
+    [MenuRow::ChangeComment, MenuRow::PostToGithub, MenuRow::ResendAll, MenuRow::Finish, MenuRow::Undo];
 
 impl MenuRow {
     pub(super) fn binding(self) -> Action {
         match self {
             Self::ChangeComment => Action::ChangeComment,
+            Self::PostToGithub => Action::PostToGithub,
             Self::ResendAll => Action::ResendAll,
             Self::Finish => Action::FinishReview,
             Self::Undo => Action::UndoFinish,
@@ -140,12 +143,31 @@ impl Screen {
             }
             Mode::ConfirmQuit => {
                 match self.keys.action(&key, keys::CONFIRM_QUIT) {
-                    Some(Action::Yes | Action::Confirm) => {
+                    // Only this review's notes can be sent from here.
+                    Some(Action::Yes | Action::Confirm) if self.has_unsent() => {
                         self.mode = Mode::Browse;
                         self.send_and_quit();
                     }
                     Some(Action::No) => self.quit = true,
-                    Some(Action::Back) => self.mode = Mode::Browse,
+                    Some(Action::Back) => {
+                        self.mode = Mode::Browse;
+                        self.go_to_unsent_elsewhere();
+                    }
+                    _ => {}
+                }
+                Ok(())
+            }
+            Mode::ConfirmApprove => {
+                match self.keys.action(&key, keys::CONFIRM_QUIT) {
+                    Some(Action::Yes | Action::Confirm) => {
+                        self.mode = Mode::Browse;
+                        self.approve_asking();
+                    }
+                    Some(Action::No) => self.mode = Mode::Browse,
+                    Some(Action::Back) => {
+                        self.mode = Mode::Browse;
+                        self.go_to_unsent_elsewhere();
+                    }
                     _ => {}
                 }
                 Ok(())
@@ -160,8 +182,10 @@ impl Screen {
                     PickerKey::Stay => {}
                     PickerKey::Close => {
                         self.mode = Mode::Browse;
-                        if self.pick_then.take().is_some() {
-                            self.status = Some("nothing sent".into());
+                        match self.pick_then.take() {
+                            Some(PickThen::Approve) => self.status = Some("not approved".into()),
+                            Some(PickThen::Send { .. }) => self.status = Some("nothing sent".into()),
+                            None => {}
                         }
                     }
                     PickerKey::Chose(row) => {
@@ -182,6 +206,10 @@ impl Screen {
             Mode::Pick(pick) => self.pick_key(key, pick),
             Mode::FilterFiles => self.filter_key(key),
             Mode::Kinds(cursor) => self.kinds_key(key, cursor),
+            Mode::Post(confirm) => {
+                self.post_key(key, confirm);
+                Ok(())
+            }
             Mode::Help => {
                 let room = self.help_room.get();
                 match self.keys.action(&key, keys::HELP) {
@@ -231,6 +259,7 @@ impl Screen {
             Some(Action::FinishReview) => return self.run_menu(MenuRow::Finish),
             Some(Action::UndoFinish) => return self.run_menu(MenuRow::Undo),
             Some(Action::ChangeComment) => return self.run_menu(MenuRow::ChangeComment),
+            Some(Action::PostToGithub) => return self.run_menu(MenuRow::PostToGithub),
             Some(Action::Reload) => return self.reload(),
             Some(Action::PickTarget) => {
                 self.picker = AgentPicker::open(&self.reach, &self.real_root());
@@ -255,7 +284,15 @@ impl Screen {
                 self.open_settings();
                 return Ok(());
             }
+            Some(Action::PickChanges) => {
+                self.pick_request = true;
+                return Ok(());
+            }
             _ => {}
+        }
+        if self.gate && self.keys.approves_in_review(&key) {
+            self.approve();
+            return Ok(());
         }
         if self.focus != Focus::Diff && self.whitespace_key(&key) {
             self.toggle_whitespace();
@@ -269,6 +306,9 @@ impl Screen {
     }
 
     fn diff_key(&mut self, key: KeyEvent) -> Result<()> {
+        if self.box_key(&key)? {
+            return Ok(());
+        }
         match self.keys.action(&key, keys::DIFF) {
             Some(action) => self.diff_action(action),
             None => Ok(()),
@@ -328,8 +368,8 @@ impl Screen {
             Action::PageUp => Command::PageUp,
             Action::Top => Command::FirstSource,
             Action::Bottom => Command::LastSource,
-            Action::NextHunk => Command::NextHunk,
-            Action::PreviousHunk => Command::PreviousHunk,
+            Action::NextHunk => return self.diff.step_hunk(true),
+            Action::PreviousHunk => return self.diff.step_hunk(false),
             Action::NextFile => return self.step_file(true),
             Action::PreviousFile => return self.step_file(false),
             Action::ToggleLayout => {
@@ -360,8 +400,14 @@ impl Screen {
         self.diff.run(command)
     }
 
-    /// `h`/`l`: the old or the new side of the line under the cursor.
+    /// `h`/`l`: the old or the new side of the line under the cursor. A new file has no old
+    /// side and a deleted file no new one: the cursor stays, and the footer says so.
     fn go_to_side(&mut self, side: Side) -> Result<()> {
+        if self.diff.lacks_side(side) {
+            let name = if side == Side::Old { "old" } else { "new" };
+            self.status = Some(format!("this file has no {name} side"));
+            return Ok(());
+        }
         if self.diff.cursor_side()?.is_some_and(|now| now != side) {
             self.diff.run(Command::SwitchSide)?;
         }
@@ -408,6 +454,7 @@ impl Screen {
         self.mode = Mode::Browse;
         match row {
             MenuRow::ChangeComment => self.start_change_comment(),
+            MenuRow::PostToGithub => self.open_post(),
             MenuRow::ResendAll => self.send(true),
             MenuRow::Finish => self.finish(),
             MenuRow::Undo => return self.undo_finish(),
@@ -415,12 +462,14 @@ impl Screen {
         Ok(())
     }
 
-    /// A click on the header's Send button, menus, switches or chip does what it says. False
+    /// A click on the header's Send or Approve button, menus, switches or chip does what it says. False
     /// when it is on none of them.
     fn header_click(&mut self, at: Position) -> bool {
         let inside = |rect: Option<Rect>| rect.is_some_and(|r| r.contains(at));
         if inside(self.geometry.send_button) {
             self.send(false);
+        } else if inside(self.geometry.approve_button) {
+            self.approve();
         } else if inside(self.geometry.review_button) {
             self.mode = Mode::Menu(0);
         } else if inside(self.geometry.settings_button) {
@@ -537,7 +586,9 @@ impl Screen {
         }
         if self.geometry.diff.contains(at) {
             if click {
-                return self.press(mouse);
+                self.press(mouse)?;
+                self.follow_box();
+                return Ok(());
             }
             if let Some(whole) = &mut self.whole {
                 whole.handle_event(Event::Mouse(mouse))?;

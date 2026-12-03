@@ -15,7 +15,7 @@ use crate::keys::{self, Action};
 pub(super) enum Removal {
     /// One rail note, by annotation id.
     Note(String),
-    /// Every note that starts in this source range.
+    /// Every note on this source range, those covering it from before included.
     /// What `x` was pressed on ("block", "row", "item") names it in the question and status.
     Within(Range<usize>, &'static str),
 }
@@ -52,7 +52,7 @@ impl App {
             .store
             .placed()
             .into_iter()
-            .filter(|p| range.contains(&p.range.start))
+            .filter(|p| crate::doc::covers(p.range, range))
             .map(|p| p.annotation)
             .collect()
     }
@@ -114,7 +114,7 @@ impl App {
                 }
             }
             Removal::Within(range, on) => {
-                let removed = self.open.store.remove_starting_in(&self.open.doc, range)?;
+                let removed = self.open.store.remove_covering(&self.open.doc, range)?;
                 if removed > 0 {
                     self.mark_unsent();
                     self.sync_tree_counts();

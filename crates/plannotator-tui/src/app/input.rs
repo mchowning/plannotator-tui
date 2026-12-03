@@ -196,6 +196,7 @@ impl App {
                 self.toggle_notes();
                 return Ok(());
             }
+            Some(Action::ShowScreen) if self.no_reply_screen.is_some() => return self.show_screen(),
             _ => {}
         }
         match self.focus {
@@ -395,6 +396,8 @@ impl App {
             Some(Action::Delete) => self.act_on_block(Kind::Delete)?,
             Some(Action::ClearBlock) => self.ask_remove_in_block(),
             Some(Action::ClearAll) => self.request_clear_all(),
+            Some(Action::JoinBlock) => self.recut_block(false),
+            Some(Action::SplitBlock) => self.recut_block(true),
             Some(Action::NarrowColumn) => self.resize_column(false),
             Some(Action::WidenColumn) => self.resize_column(true),
             Some(Action::AttachImage) => self.begin_attach_image(),

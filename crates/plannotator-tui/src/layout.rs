@@ -11,6 +11,7 @@
 mod code;
 mod definitions;
 mod nested;
+mod task_heading;
 #[cfg(test)]
 mod tests;
 
@@ -26,14 +27,14 @@ use crate::decorate::{self, Decorated, RULE, Syntax};
 use crate::doc::{BlockKind, Document, Opening};
 use crate::srcmap::{LineOffsets, align};
 use crate::theme::palette;
-use crate::wrap::{Hang, Row, clip_line, rule_row, wrap_line, wrap_line_hanging, wrap_table};
+use crate::wrap::{Hang, Row, Table, clip_line, rule_row, wrap_line, wrap_line_hanging, wrap_table};
 use code::Code;
 use nested::Nested;
 
 mod background;
 mod worker_panic;
 
-use background::{Rest, each_in_parallel, lay_out};
+use background::{Rest, each_in_parallel, lay_out, lay_out_unit, units};
 pub(crate) use worker_panic::keep_hook_off_layout_threads;
 
 /// Rows of vertical space between blocks.
@@ -90,10 +91,17 @@ pub(crate) struct RenderedBlock {
     hangs: Vec<Hang>,
     /// A heading's level.
     heading: Option<u8>,
+    /// Drawn right under the block before it, with no gap row: an item of a list or a term of
+    /// a definition list after the first.
+    joined: bool,
+    /// The top-level Markdown block it is, or is an item of.
+    top: usize,
     /// A top-level code block's language and colours.
     code: Option<Code>,
     /// Fenced code inside a list or quote.
     nested: Vec<Nested>,
+    /// A table's columns, the same in every row of a table cut into rows.
+    table: Option<Table>,
     /// Rows for the current width.
     pub(crate) rows: Vec<Row>,
     /// First screen row of this block in document coordinates.
@@ -127,8 +135,8 @@ impl RenderedBlock {
             vec![rule_row(RULE, Style::new().fg(palette().idle_fg), offset, width)]
         } else if let Some(code) = &self.code {
             code.rows(&self.text.lines, &self.offsets, width)
-        } else if self.kind == BlockKind::Table {
-            wrap_table(&self.text.lines, &self.offsets, width)
+        } else if let Some(table) = &self.table {
+            wrap_table(&self.text.lines, &self.offsets, table, width)
         } else if self.kind.preserves_columns() {
             lines().map(|(l, o)| clip_line(l, o, width)).collect()
         } else if self.hangs.is_empty() {
@@ -142,17 +150,38 @@ impl RenderedBlock {
     }
 }
 
+/// `source`, the text of a block of `kind`, through the Markdown renderer. With `sibling`,
+/// the line of an empty list item, `source` is rendered after it and a blank line, and the
+/// sibling's line is dropped. A task box inside a heading is escaped (`task_heading`).
+fn markdown(source: &str, kind: BlockKind, sibling: Option<&str>) -> Text<'static> {
+    let escaped = task_heading::escape_boxes(source);
+    let protected = protect(&escaped);
+    let options = Options::new(Styles { fences: kind != BlockKind::CodeBlock });
+    let text = match sibling {
+        Some(sibling) => {
+            let mut text =
+                own(tui_markdown::from_str_with_options(&format!("{sibling}\n\n{protected}"), &options));
+            if !text.lines.is_empty() {
+                text.lines.remove(0);
+            }
+            text
+        }
+        None => own(tui_markdown::from_str_with_options(&protected, &options)),
+    };
+    if matches!(protected, Cow::Owned(_)) { strip_marks(text) } else { text }
+}
+
 fn render_block(doc: &Document, index: usize) -> RenderedBlock {
     let source = doc.block_text(index);
     let kind = doc.blocks.get(index).map_or(BlockKind::Other, |b| b.kind);
     let base = doc.blocks.get(index).map_or(0, |b| b.range.start);
     let opening = doc.blocks.get(index).map(|b| &b.opening);
-    let protected = protect(source);
-    let styles = Styles { fences: kind != BlockKind::CodeBlock };
-    let text = own(tui_markdown::from_str_with_options(&protected, &Options::new(styles)));
-    let text = if matches!(protected, Cow::Owned(_)) { strip_marks(text) } else { text };
+    // An item of a loose list is drawn as the second item of a loose list, after an empty
+    // one whose line is then dropped: alone it may parse as a tight list of one.
+    let sibling = doc.blocks.get(index).filter(|b| b.loose).and_then(|_| loose_sibling(source));
+    let text = markdown(source, kind, sibling.as_deref());
     let plain: Vec<String> = text.lines.iter().map(ToString::to_string).collect();
-    let block = |Decorated { text, offsets, hangs }, nested| RenderedBlock {
+    let block = |Decorated { text, offsets, hangs, .. }, nested| RenderedBlock {
         text,
         offsets,
         kind,
@@ -166,32 +195,204 @@ fn render_block(doc: &Document, index: usize) -> RenderedBlock {
             _ => None,
         },
         nested,
+        table: None,
+        joined: doc.blocks.get(index).is_some_and(|b| b.joined),
+        top: doc.blocks.get(index).map_or(0, |b| b.top),
         rows: Vec::new(),
         first_row: 0,
     };
     match kind {
         BlockKind::List | BlockKind::BlockQuote => {
-            let syntax = Syntax::parse(source, base);
-            let offsets = align(&plain, &syntax.aligned_source(source, base), base);
-            let decorated = decorate::decorate(&syntax, source, base, text, offsets);
-            let nested = nested::find(source, base);
-            if nested.is_empty() {
-                block(decorated, nested)
-            } else {
-                block(nested::restyle(decorated, &nested), nested)
-            }
+            let number = match opening {
+                Some(&Opening::Number(number)) => Some(number),
+                _ => None,
+            };
+            // An item the next item of its list follows keeps the row its last code leaves,
+            // as the whole list draws it.
+            let continues = doc.blocks.get(index + 1).is_some_and(|b| b.joined);
+            let (decorated, nested) = container(source, base, text, number, continues);
+            block(decorated, nested)
         }
         BlockKind::DefinitionList => {
             let offsets = align(&plain, source, base);
             let definitions = definitions::ranges(source, base);
             let (lines, offsets, hangs) = definitions::indent(text.lines, offsets, &definitions);
-            block(Decorated { text: Text::from(lines).style(text.style), offsets, hangs }, Vec::new())
+            let text = Text::from(lines).style(text.style);
+            block(Decorated { text, offsets, hangs, placed: Vec::new() }, Vec::new())
         }
         _ => {
             let offsets = align(&plain, source, base);
-            block(Decorated { text, offsets, hangs: Vec::new() }, Vec::new())
+            let decorated = Decorated { text, offsets, hangs: Vec::new(), placed: Vec::new() };
+            let mut rendered = block(decorated, Vec::new());
+            if kind == BlockKind::Table {
+                rendered.table = Some(Table::of(&rendered.text.lines, &rendered.offsets));
+            }
+            rendered
         }
     }
+}
+
+/// `text`, a list or quote rendered from `source` at absolute `base`, given its bullets,
+/// numbers and bars, and the code inside it its look. `number` is the first item's number
+/// in its list; `continues` says the next item of the list follows.
+fn container(
+    source: &str,
+    base: usize,
+    text: Text<'static>,
+    number: Option<u64>,
+    continues: bool,
+) -> (Decorated, Vec<Nested>) {
+    let plain: Vec<String> = text.lines.iter().map(ToString::to_string).collect();
+    let mut syntax = Syntax::parse(source, base);
+    if let Some(number) = number {
+        syntax.number_first_item(number);
+    }
+    let offsets = align(&plain, &syntax.aligned_source(source, base), base);
+    let decorated = decorate::decorate(&syntax, source, base, text, offsets);
+    let nested = nested::find(source, base);
+    if nested.is_empty() {
+        (decorated, nested)
+    } else {
+        (nested::restyle(decorated, &nested, continues), nested)
+    }
+}
+
+/// The items of a list cut with the lists nested in it, `parts` of `doc`, laid out `width`
+/// columns wide. The whole list is rendered once and its lines dealt out by the source they
+/// show, so the items draw the whole list. A line that shows none goes with the item its
+/// prefix was drawn for, but no further than the next item: an empty item's bullet with that
+/// item, a blank row with the item above it.
+fn list_items(doc: &Document, parts: Range<usize>, width: usize) -> Vec<RenderedBlock> {
+    let parts = doc.blocks.get(parts).unwrap_or_default();
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else { return Vec::new() };
+    let base = first.range.start;
+    let source = doc.source.get(base..last.range.end).unwrap_or_default();
+    let text = markdown(source, BlockKind::List, None);
+    let style = text.style;
+    let (Decorated { text, offsets, hangs, placed }, nested) = container(source, base, text, None, false);
+    let part_of = |offset: usize| parts.partition_point(|b| b.range.start <= offset).saturating_sub(1);
+    let mut dealt: Vec<(Decorated, Vec<Nested>)> = parts
+        .iter()
+        .map(|_| {
+            let empty = Decorated {
+                text: Text::default(),
+                offsets: Vec::new(),
+                hangs: Vec::new(),
+                placed: Vec::new(),
+            };
+            (empty, Vec::new())
+        })
+        .collect();
+    let mut part = 0;
+    let mut hangs = hangs.into_iter();
+    let mut placed = placed.into_iter();
+    for (line, offsets) in text.lines.into_iter().zip(offsets) {
+        let placed = placed.next().flatten();
+        part = match offsets.iter().flatten().next() {
+            Some(&offset) => part_of(offset),
+            None => part.max(placed.map_or(part, part_of).min(part + 1)),
+        };
+        let hang = hangs.next();
+        if let Some((decorated, _)) = dealt.get_mut(part) {
+            decorated.text.lines.push(line);
+            decorated.offsets.push(offsets);
+            decorated.hangs.extend(hang);
+        }
+    }
+    for code in nested {
+        if let Some((_, nested)) = dealt.get_mut(part_of(code.start())) {
+            nested.push(code);
+        }
+    }
+    parts
+        .iter()
+        .zip(dealt)
+        .map(|(block, (Decorated { text, offsets, hangs, .. }, nested))| {
+            let mut rendered = RenderedBlock {
+                text: text.style(style),
+                offsets,
+                kind: BlockKind::List,
+                hangs,
+                heading: None,
+                joined: block.joined,
+                top: block.top,
+                code: None,
+                nested,
+                table: None,
+                rows: Vec::new(),
+                first_row: 0,
+            };
+            rendered.wrap(width);
+            rendered
+        })
+        .collect()
+}
+
+/// The rows of a table cut into them, `parts` of `doc`, laid out `width` columns wide. The
+/// whole table is rendered once and its lines dealt out in order, a border going with the
+/// row above it and the top border with the header, so the parts draw the whole table.
+fn table_rows(doc: &Document, parts: Range<usize>, width: usize) -> Vec<RenderedBlock> {
+    let parts = doc.blocks.get(parts).unwrap_or_default();
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else { return Vec::new() };
+    let base = first.range.start;
+    let source = doc.source.get(base..last.range.end).unwrap_or_default();
+    let text = markdown(source, BlockKind::Table, None);
+    let plain: Vec<String> = text.lines.iter().map(ToString::to_string).collect();
+    let offsets = align(&plain, source, base);
+    let table = Table::of(&text.lines, &offsets);
+    let mut dealt: Vec<(Vec<Line<'static>>, Vec<LineOffsets>)> =
+        parts.iter().map(|_| Default::default()).collect();
+    let mut part = None;
+    for ((line, offsets), plain) in text.lines.into_iter().zip(offsets).zip(&plain) {
+        if !plain.starts_with(['┌', '├', '└']) {
+            part = Some(part.map_or(0, |part: usize| (part + 1).min(parts.len() - 1)));
+        }
+        if let Some((lines, map)) = dealt.get_mut(part.unwrap_or(0)) {
+            lines.push(line);
+            map.push(offsets);
+        }
+    }
+    let style = text.style;
+    parts
+        .iter()
+        .zip(dealt)
+        .enumerate()
+        .map(|(index, (block, (lines, offsets)))| {
+            let mut table = table.clone();
+            table.continues = index + 1 < parts.len();
+            let mut rendered = RenderedBlock {
+                text: Text::from(lines).style(style),
+                offsets,
+                kind: BlockKind::Table,
+                hangs: Vec::new(),
+                heading: None,
+                joined: block.joined,
+                top: block.top,
+                code: None,
+                nested: Vec::new(),
+                table: Some(table),
+                rows: Vec::new(),
+                first_row: 0,
+            };
+            rendered.wrap(width);
+            rendered
+        })
+        .collect()
+}
+
+/// The line of an empty list item that, a blank line before `item`, makes `item` the second
+/// item of a loose list of its kind: the same bullet, or the number before the item's own
+/// with the same `.` or `)`, so the item keeps its number. `None` for an item numbered 0.
+fn loose_sibling(item: &str) -> Option<String> {
+    let line = item.lines().next()?.trim_start_matches(' ');
+    let bullet = line.chars().next().filter(|c| matches!(c, '-' | '*' | '+'));
+    if let Some(bullet) = bullet {
+        return Some(bullet.to_string());
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    let delimiter = line.get(digits..)?.chars().next().filter(|c| matches!(c, '.' | ')'))?;
+    let number: u64 = line.get(..digits)?.parse().ok()?;
+    Some(format!("{}{delimiter}", number.checked_sub(1)?))
 }
 
 /// Languages a reader meets first: the info string and code of the first few code blocks
@@ -240,19 +441,21 @@ impl DocLayout {
 
     /// Lay out the first screens of `doc` now and the rest on a background thread, so a
     /// long document shows without waiting for its last block. Rows already laid out never
-    /// move when the rest arrives: each block's rows depend on that block alone.
+    /// move when the rest arrives: each block's rows depend on that block alone, or on the
+    /// table it is a row of, which is laid out in one go.
     pub(crate) fn start(doc: &Document, width: usize) -> Self {
         crate::highlight::warm_up(first_code(doc));
         let width = width.max(1);
         let mut blocks = Vec::new();
         let mut rows = 0;
-        for index in 0..doc.blocks.len() {
+        for unit in units(doc, 0..doc.blocks.len()) {
             if rows >= FIRST_ROWS {
                 break;
             }
-            let block = RenderedBlock::new(doc, index, width);
-            rows += block.rows.len() + BLOCK_GAP;
-            blocks.push(block);
+            for block in lay_out_unit(doc, unit, width) {
+                rows += block.rows.len() + BLOCK_GAP;
+                blocks.push(block);
+            }
         }
         let rest = (blocks.len() < doc.blocks.len()).then(|| Rest::spawn(doc, blocks.len(), width));
         let mut layout = Self { width, blocks, total_rows: 0, rest };
@@ -302,17 +505,21 @@ impl DocLayout {
         self.place();
     }
 
-    /// Give each block its first row: one gap row apart, and more above a section heading.
+    /// Give each block its first row: one gap row apart unless joined to the one before, and
+    /// more above a section heading.
     fn place(&mut self) {
         let mut row = 0usize;
         for (index, block) in self.blocks.iter_mut().enumerate() {
+            if index > 0 && !block.joined {
+                row += BLOCK_GAP;
+            }
             if index > 0 && block.heading.is_some_and(|level| level <= 2) {
                 row += SECTION_GAP;
             }
             block.first_row = row;
-            row += block.rows.len() + BLOCK_GAP;
+            row += block.rows.len();
         }
-        self.total_rows = row.saturating_sub(BLOCK_GAP);
+        self.total_rows = row;
     }
 
     /// Which block owns a document row (gap rows belong to nobody).
@@ -382,17 +589,24 @@ impl DocLayout {
     }
 
     /// The rendered text under a source range, in the web client's form: rendered
-    /// characters whose source offset falls in `range`, blocks joined with no separator.
+    /// characters whose source offset falls in `range`, top-level blocks joined with no
+    /// separator.
     ///
     /// The renderer maps a soft line break to nothing, so a break inside a wrapping block
     /// is recovered from the source: when consecutive rendered characters skip over
     /// whitespace in the source, one space is emitted (the DOM renders a soft break as a
-    /// space). Code and tables keep their newlines.
+    /// space). Code and tables keep their newlines. Items of one top-level block are read
+    /// as one, so the text is the same however [`Blocks`](crate::doc::Blocks) cuts them.
     pub(crate) fn rendered_in_range(&self, source: &str, range: &Range<usize>) -> String {
         let mut out = String::new();
+        let mut last_offset: Option<usize> = None;
+        let mut top = None;
         for block in &self.blocks {
             let break_char = if block.kind.preserves_columns() { '\n' } else { ' ' };
-            let mut last_offset: Option<usize> = None;
+            if top != Some(block.top) {
+                last_offset = None;
+                top = Some(block.top);
+            }
             let chars = block.text.lines.iter().zip(&block.offsets).flat_map(|(line, offsets)| {
                 line.spans.iter().flat_map(|s| s.content.chars()).zip(offsets.iter())
             });

@@ -15,34 +15,47 @@
 //!   and `hc review`, and the pane they open.
 //! - [`input`]: keys and the mouse; [`mouse`]: clicks and drags in the diff. [`draw`],
 //!   [`header`], [`footer`], [`rail`] and [`overlays`]: the frame; [`compose_at`]: where the
-//!   comment box opens. [`divider`]: dragging the lines between the panes and between a split
+//!   comment box opens; [`inline`]: notes drawn in the diff. [`divider`]: dragging the lines between the panes and between a split
 //!   diff's sides.
 //! - [`settings`]: how the diff is drawn (`[review]`), its menu, and remembering the choices.
-//! - [`send`]: send, resend, finish and undo. [`pi`]: the Pi link.
+//! - [`send`]: send, resend, finish and undo. [`approve`]: Approve, under `--gate`. [`pi`]:
+//!   the Pi link.
+//! - [`pick`]: the change picker (`p`, `review --pick`): what to review, and switching to it.
 //! - [`watch`]: noticing that the diff changed on disk, for the footer.
 //! - [`whole`]: the whole-file view (`o`, `O`), a second diffs-rs engine.
-//! - [`cli`]: `plannotator-tui review [--staged | --base REF | --commit SHA | PR] [DIR]`.
+//! - [`post`]: posting the notes to the pull request on GitHub, after a summary
+//!   ([`post_view`] draws it).
+//! - [`cli`]: `plannotator-tui review [--staged | --unstaged | --base REF | --commit SHA | PR |
+//!   --pick] [DIR]`.
 //!
 //! A pull request review (`PR` is a GitHub link, `N` or `#N`) fetches the PR with the
 //! person's `gh` login into their clone or a cache repository ([`capture`]), and sends to the
-//! agent as any review does. Nothing is posted to GitHub.
+//! agent as any review does. It can also post the notes to the PR as one GitHub review
+//! ([`post`]), only after the person confirms a summary of what it posts.
 
+mod approve;
 pub(crate) mod cli;
 mod compose_at;
 mod diff;
 mod divider;
 mod drafts;
 mod draw;
+mod exit;
 mod files;
 mod footer;
 mod header;
 pub(crate) mod herdr;
+mod inline;
 mod input;
 mod jump;
 mod mouse;
 mod notes;
 mod overlays;
 mod pi;
+pub(crate) mod pick;
+mod post;
+mod post_view;
+mod program_status;
 mod rail;
 pub(crate) mod scope;
 mod send;
@@ -95,6 +108,9 @@ enum Mode {
     Compose(Draft),
     /// Quit was asked for while notes are unsent; the footer asks first.
     ConfirmQuit,
+    /// Approve was asked for while notes wait on reviews this session left; the footer asks
+    /// first.
+    ConfirmApprove,
     /// The Review menu, with its highlighted row.
     Menu(usize),
     PickTarget,
@@ -107,6 +123,8 @@ enum Mode {
     Kinds(usize),
     /// The diff settings menu, with its highlighted row.
     Settings(usize),
+    /// The summary before a post to GitHub.
+    Post(post::Confirm),
 }
 
 /// Which pane keys go to.
@@ -129,6 +147,8 @@ struct Geometry {
     /// The file list's rows drawn last frame: their screen row and key.
     file_rows: Vec<(u16, String)>,
     send_button: Option<Rect>,
+    /// Approve, under `--gate`.
+    approve_button: Option<Rect>,
     review_button: Option<Rect>,
     settings_button: Option<Rect>,
     /// The layout switch's two halves: `true` for Split.
@@ -145,6 +165,8 @@ struct Geometry {
     /// The buttons of the toolbar beside a mouse selection, and the whole bar.
     toolbar: Vec<(Rect, crate::keys::Action)>,
     toolbar_bar: Option<Rect>,
+    /// The notes' boxes drawn in the diff last frame, with their ids.
+    boxes: Vec<(Rect, u64)>,
     /// The columns the comment box wrapped to last frame; 0 before its first.
     compose_wrap: usize,
     /// Where the comment box drew its text, and the first of the text's rows shown there.
@@ -152,6 +174,10 @@ struct Geometry {
 }
 
 /// The review screen.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent toggles and requests, none of them a state machine"
+)]
 pub(crate) struct Screen {
     repo: Repo,
     capture: Capture,
@@ -188,13 +214,18 @@ pub(crate) struct Screen {
     notes_rail: NotesRail,
     /// The changed files on the left, and their filter.
     files: files::FileList,
+    /// The notes drawn in the diff, when the Notes setting says so.
+    inline: inline::Inline,
     compose: Compose,
     /// The side of its lines the open comment box took.
     compose_at: Option<compose_at::Placed>,
     send_state: SendState,
     last_send: crate::ui::send_button::LastSend,
-    /// Notes the last finish archived, for undo.
-    undo: Vec<String>,
+    /// What `undo-finish` takes back, the last first: a finish, or a removed note.
+    undo: Vec<send::Undo>,
+    /// The undo histories of the reviews switched away from in this session, by their
+    /// record's path, for when they are back.
+    undos: std::collections::HashMap<PathBuf, Vec<send::Undo>>,
     status: Option<String>,
     geometry: Geometry,
     /// A drag with the left button in the diff, until the release.
@@ -220,6 +251,16 @@ pub(crate) struct Screen {
     /// The key help's scroll, and how far it can scroll at the size drawn last.
     help_scroll: usize,
     help_room: std::cell::Cell<usize>,
+    /// `pick-changes` was pressed: the event loop opens the change picker over the review.
+    pick_request: bool,
+    /// The other reviews this session showed, for the notes left unsent on them.
+    switched: pick::shown::Switched,
+    /// A `gh` call for the post summary under way: the PR check, or the post.
+    post_job: Option<post::Job>,
+    /// `--gate`: Approve beside Send ([`approve`]).
+    gate: bool,
+    /// The approval for whoever ran the review, when it had no agent to tell.
+    for_caller: Option<String>,
     quit: bool,
 }
 
@@ -289,11 +330,13 @@ impl Screen {
             rail_scroll: 0,
             notes_rail: NotesRail::default(),
             files: files::FileList::default(),
+            inline: inline::Inline::new(settings.now.notes),
             compose: Compose::default(),
             compose_at: None,
             send_state: SendState::Ready,
             last_send: crate::ui::send_button::LastSend::None,
             undo: Vec::new(),
+            undos: std::collections::HashMap::new(),
             status: None,
             geometry: Geometry::default(),
             drag: None,
@@ -308,6 +351,11 @@ impl Screen {
             nav: jump::Nav::default(),
             help_scroll: 0,
             help_room: std::cell::Cell::new(0),
+            pick_request: false,
+            switched: pick::shown::Switched::default(),
+            post_job: None,
+            gate: false,
+            for_caller: None,
             quit: false,
         };
         screen.notes_rail.settle(!screen.store.annotations().is_empty());
@@ -344,20 +392,33 @@ impl Screen {
     }
 
     /// Whether the rail is shown, width allowing. Hidden, notes keep their gutter marks.
+    /// With notes inline only, it shows once opened by hand, for the session.
     fn rail_shown(&self) -> bool {
+        if self.settings.now.notes == crate::config::review::Notes::Inline {
+            return self.inline.rail;
+        }
         self.notes_rail.shown(!self.store.annotations().is_empty())
     }
 
     /// `toggle-notes`: close the rail, or open it again, and remember which. The next frame
     /// gives the diff the rail's columns, or takes them back, and the viewer reflows as on a
-    /// resize.
+    /// resize. With notes inline only, it opens or closes for the session.
     fn toggle_notes(&mut self) {
+        if self.settings.now.notes == crate::config::review::Notes::Inline {
+            self.inline.rail = !self.inline.rail;
+            self.after_rail_change(Ok(()));
+            return;
+        }
         let remembered = self.notes_rail.toggle(!self.store.annotations().is_empty(), &self.data_dir);
         self.after_rail_change(remembered);
     }
 
     /// Moving the focus to the notes opens a closed rail.
     fn reveal_notes(&mut self) {
+        if self.settings.now.notes == crate::config::review::Notes::Inline {
+            self.inline.rail = true;
+            return;
+        }
         let remembered = self.notes_rail.reveal(!self.store.annotations().is_empty(), &self.data_dir);
         self.after_rail_change(remembered);
     }
@@ -384,6 +445,11 @@ impl Screen {
         self.quit
     }
 
+    /// Whether `pick-changes` was pressed since the last call.
+    pub(crate) fn take_pick_request(&mut self) -> bool {
+        std::mem::take(&mut self.pick_request)
+    }
+
     /// Take what the viewers, the Pi link, the disk watch and the agent finder have ready, and
     /// scroll for a drag held past the diff's edge.
     /// True when the screen changed.
@@ -399,6 +465,7 @@ impl Screen {
         changed |= self.take_attributes()?;
         changed |= self.poll_pi();
         changed |= self.poll_search()?;
+        changed |= self.poll_post();
         let typing = matches!(self.mode, Mode::Compose(_))
             || self.last_key.is_some_and(|at| at.elapsed() < watch::QUIET_AFTER_KEY);
         changed |= self.watch.poll(&self.repo, &self.capture.scope, !typing);
@@ -414,11 +481,14 @@ impl Screen {
         Ok(changed || self.diff.needs_draw() || whole_draw)
     }
 
-    pub(crate) fn after_draw(&mut self) {
+    /// After a frame. True when the keys already waiting should be dropped: the post
+    /// summary just came on screen, and they were typed before it.
+    pub(crate) fn after_draw(&mut self) -> bool {
         self.diff.after_draw();
         if let Some(whole) = &mut self.whole {
             whole.after_draw();
         }
+        self.post_shown()
     }
 
     /// Stop the viewer's workers. Call it once the loop ends, so their errors are reported.
@@ -510,6 +580,7 @@ impl Screen {
         if let Err(err) = self.diff.set_markers(&marks) {
             self.status = Some(format!("could not mark notes in the diff: {err:#}"));
         }
+        self.sync_boxes();
         self.sync_whole_markers();
     }
 
@@ -548,29 +619,52 @@ impl Screen {
 /// nothing to show: `No uncommitted changes in app`. A pull request is fetched with `gh`
 /// into `dir`'s clone of its repository, else into a bare cache repository under the data
 /// dir (`clients/plannotator-tui/pulls/<host>/<owner>/<repo>.git`).
+#[cfg(test)]
 pub(crate) fn capture(dir: &Path, request: &plannotator_tui_review::Request) -> Result<(Repo, Capture)> {
-    use plannotator_tui_review::{Gh, Request, Scope};
-    let (repo, capture) = if let Request::PullRequest { pr } = request {
-        let cache = crate::workspace_paths::data_dir().join("clients").join("plannotator-tui").join("pulls");
-        Repo::pull_request(dir, pr, &cache, &Gh::default())
-            .with_context(|| format!("reviewing pull request {pr}"))?
-    } else {
-        let repo = Repo::discover(dir)?;
-        let capture = repo.open(request).with_context(|| format!("reviewing {}", repo.root().display()))?;
-        (repo, capture)
-    };
-    if capture.is_empty() {
-        let root = repo.root();
-        let name =
-            root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into());
-        let what = match &capture.scope {
-            Scope::Uncommitted => "uncommitted changes".to_owned(),
-            Scope::Staged => "staged changes".to_owned(),
-            Scope::Branch { base } => format!("changes since {base}"),
-            Scope::Commit { sha } => format!("changes in commit {}", sha.get(..7).unwrap_or(sha)),
-            Scope::PullRequest { url, .. } => anyhow::bail!("No changes in {url}"),
-        };
-        anyhow::bail!("No {what} in {name}");
+    let (repo, capture) = capture_any(dir, request)?;
+    match nothing_to_review(&repo, &capture) {
+        Some(nothing) => anyhow::bail!(nothing),
+        None => Ok((repo, capture)),
     }
+}
+
+/// [`capture`], empty or not.
+pub(crate) fn capture_any(dir: &Path, request: &plannotator_tui_review::Request) -> Result<(Repo, Capture)> {
+    use plannotator_tui_review::{Gh, Request};
+    if let Request::PullRequest { pr } = request {
+        let cache = crate::workspace_paths::data_dir().join("clients").join("plannotator-tui").join("pulls");
+        return Repo::pull_request(dir, pr, &cache, &Gh::default())
+            .with_context(|| format!("reviewing pull request {pr}"));
+    }
+    let repo = Repo::discover(dir)?;
+    let capture = repo.open(request).with_context(|| format!("reviewing {}", repo.root().display()))?;
     Ok((repo, capture))
+}
+
+/// A bare review with nothing to show opens the picker instead, once there is a commit to
+/// pick: in a repository with none, the picker could only say there is nothing.
+pub(crate) fn picks_instead(repo: &Repo) -> bool {
+    repo.commits(0, 1).is_ok_and(|commits| !commits.is_empty())
+}
+
+/// What to say when `capture` has nothing to show: `No uncommitted changes in app`.
+pub(crate) fn nothing_to_review(repo: &Repo, capture: &Capture) -> Option<String> {
+    use plannotator_tui_review::Scope;
+    if !capture.is_empty() {
+        return None;
+    }
+    let root = repo.root();
+    let name = root.file_name().map_or_else(|| root.display().to_string(), |n| n.to_string_lossy().into());
+    let what = match &capture.scope {
+        Scope::Uncommitted => "uncommitted changes".to_owned(),
+        Scope::Staged => "staged changes".to_owned(),
+        Scope::Unstaged => "unstaged changes".to_owned(),
+        Scope::Branch { base } => format!("changes since {base}"),
+        Scope::Commit { sha } => format!("changes in commit {}", sha.get(..7).unwrap_or(sha)),
+        Scope::Range { from, to } => {
+            format!("changes in commits {}..{}", from.get(..7).unwrap_or(from), to.get(..7).unwrap_or(to))
+        }
+        Scope::PullRequest { url, .. } => return Some(format!("No changes in {url}")),
+    };
+    Some(format!("No {what} in {name}"))
 }

@@ -1,6 +1,7 @@
 //! The header: the send button, for file and folder reviews the Review menu button, and
-//! the unread count when there is one; a gated review puts its Approve button on the edge.
-//! They wrap onto another row only when a pane is too narrow for all of them.
+//! the unread count when there is one. A gated review puts its Approve button before Send,
+//! as the code review does. They wrap onto another row only when a pane is too narrow for
+//! all of them.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -28,16 +29,15 @@ enum Button {
 
 impl App {
     /// Buttons with their rects relative to the header, right to left: send on the edge,
-    /// the Review menu to its left. A gated review puts Approve on the edge, before send.
+    /// Approve to its left in a gated review, then the Review menu.
     fn header_buttons(&self, width: u16) -> Vec<(Button, String, Rect)> {
         if width == 0 {
             return Vec::new();
         }
-        let mut labels = Vec::new();
+        let mut labels = vec![(Button::Send, self.send_label())];
         if self.gate == Gate::Approve {
             labels.push((Button::Approve, self.approve_label()));
         }
-        labels.push((Button::Send, self.send_label()));
         if self.is_file_review() {
             labels.push((Button::Review, self.review_label()));
         }

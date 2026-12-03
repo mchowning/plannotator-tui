@@ -162,6 +162,9 @@ const LIST: &str = "# L\n\n- one\n- two is a longer item, long enough that it ha
 fn list_app() -> App {
     let source = DocumentSource::new(LIST.to_owned(), "l", true, Provenance::Stdin);
     let mut app = App::open(source, 60, Box::new(Discard)).expect("app opens");
+    // Parts step through a whole list; split lists (the default) make each item a block.
+    app.open.doc = crate::doc::Document::parse_into(app.open.doc.source.clone(), crate::doc::Blocks::WHOLE);
+    app.open.layout = crate::layout::DocLayout::build(&app.open.doc, 60);
     app.data_dir = std::env::temp_dir().join(format!("plannotator-tui-list-items-{}", std::process::id()));
     app
 }

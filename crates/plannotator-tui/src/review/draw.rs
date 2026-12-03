@@ -86,9 +86,17 @@ impl Screen {
         self.decide_auto(area.width, diff.width)?;
         self.draw_header(frame, header);
         let cursor_selected = self.cursor_selected();
-        match &mut self.whole {
-            Some(whole) => whole.draw(frame, diff)?,
-            None => self.diff.draw(frame, diff)?,
+        if let Some(whole) = &mut self.whole {
+            whole.draw(frame, diff)?;
+        } else {
+            // The notes' boxes as the last frame's columns size them, then again for this
+            // frame's when those changed (a resize, a pane opened or closed, the line between
+            // the sides moved), drawn again before anything shows.
+            self.sync_boxes();
+            self.diff.draw(frame, diff)?;
+            if self.sync_boxes() {
+                self.diff.draw(frame, diff)?;
+            }
         }
         let (middle, code) = match self.active_diff_mut() {
             Some(shown) => {
@@ -99,6 +107,8 @@ impl Screen {
         };
         let code = |y: u16| code.get(usize::from(y - diff.y)).copied().unwrap_or(true);
         let selected = super::mouse::tint_selection(frame.buffer_mut(), diff, middle, cursor_selected, code);
+        self.draw_boxes(frame);
+        self.tell_saved_below();
         if files.width > 0 {
             let listing = self.listing();
             self.draw_files(frame, files, &listing);
@@ -127,9 +137,13 @@ impl Screen {
                 let pick = pick.clone();
                 self.draw_pick(frame, diff, &pick);
             }
+            Mode::Post(confirm) => {
+                let confirm = confirm.clone();
+                self.draw_post(frame, area, &confirm);
+            }
             Mode::Browse => self.draw_toolbar(frame, diff, selected),
             Mode::Kinds(cursor) => self.draw_kinds(frame, *cursor),
-            Mode::ConfirmQuit | Mode::FilterFiles => {}
+            Mode::ConfirmQuit | Mode::ConfirmApprove | Mode::FilterFiles => {}
         }
         // Last, so whatever was drawn over the line between the sides (the toolbar, a box)
         // keeps its cells and takes their clicks.
@@ -137,10 +151,11 @@ impl Screen {
         Ok(())
     }
 
-    /// The header's name for what is reviewed: `Uncommitted`, `Commit 1a2b3c4`, or for a pull
-    /// request `PR #123 · title · base ← head`, its title cut to [`PR_TITLE_MAX`] characters.
+    /// The header's name for what is reviewed: `Uncommitted`, `Commit 1a2b3c4`,
+    /// `3 commits 1a2b3c4..9f8e7d6`, or for a pull request `PR #123 · title · base ← head`, its
+    /// title cut to [`PR_TITLE_MAX`] characters.
     pub(super) fn scope_title(&self) -> String {
-        let Some(pull) = &self.capture.pull else { return self.capture.scope.title() };
+        let Some(pull) = &self.capture.pull else { return self.capture.title() };
         let view = &pull.view;
         let mut title: String = view.title.chars().take(PR_TITLE_MAX).collect();
         if view.title.chars().count() > PR_TITLE_MAX {

@@ -42,7 +42,7 @@ fn clearing_the_first_block_keeps_the_general_comment() {
     let (root, _location, doc, mut store) = fixture("clear-block");
     store.set_general(&doc, "overall".into()).expect("saved");
     let first = doc.blocks[0].range.clone();
-    assert_eq!(store.remove_starting_in(&doc, &first).expect("cleared"), 0);
+    assert_eq!(store.remove_covering(&doc, &first).expect("cleared"), 0);
     assert!(store.general().is_some());
     std::fs::remove_dir_all(&root).expect("cleanup");
 }

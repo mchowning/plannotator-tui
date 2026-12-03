@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) mod review;
 
+use crate::doc::Blocks;
 use crate::keys::Keymap;
 use crate::notes_rail::RailStart;
 use crate::theme::{Colors, ThemeSetting};
@@ -80,6 +81,9 @@ pub(crate) struct UiConfig {
     /// How the notes rail starts: `when-notes`, `shown` or `hidden`. A choice made with
     /// `toggle-notes` (`z`) is remembered and wins over it; see `notes_rail`.
     pub(crate) notes_rail: RailStart,
+    /// `[ui.blocks]`: per kind, `split` makes each item of a list, quote or definition list,
+    /// or each row of a table, one block, `whole` keeps it one.
+    pub(crate) blocks: Blocks,
 }
 
 impl Default for UiConfig {
@@ -92,6 +96,7 @@ impl Default for UiConfig {
             copy_on_select: true,
             comment_width: 64,
             notes_rail: RailStart::default(),
+            blocks: Blocks::default(),
         }
     }
 }
@@ -311,6 +316,7 @@ impl Config {
 #[allow(clippy::expect_used, reason = "tests assert by panicking")]
 mod tests {
     use super::*;
+    use crate::doc::{Cut, Lists};
 
     #[test]
     fn empty_file_is_the_default_config() {
@@ -480,6 +486,26 @@ mod tests {
         }
         let err = Config::parse("[ui]\nnotes_rail = \"off\"\n").expect_err("rejected");
         assert!(err.to_string().contains("off"), "{err}");
+    }
+
+    #[test]
+    fn blocks_split_lists_and_definitions_but_not_quotes_unless_set() {
+        let default =
+            Blocks { lists: Lists::Split, quotes: Cut::Whole, definitions: Cut::Split, tables: Cut::Whole };
+        assert_eq!(Config::default().ui.blocks, default);
+        for (lists, cut) in [("whole", Lists::Whole), ("nested", Lists::Nested)] {
+            let toml = format!("[ui.blocks]\nlists = \"{lists}\"\nquotes = \"split\"\n");
+            let config = Config::parse(&toml).expect("parses");
+            assert_eq!(
+                config.ui.blocks,
+                Blocks { lists: cut, quotes: Cut::Split, definitions: Cut::Split, tables: Cut::Whole }
+            );
+            assert_eq!(Config::parse(&config.to_toml().expect("serializes")).expect("parses"), config);
+        }
+        let err = Config::parse("[ui.blocks]\nlists = \"items\"\n").expect_err("rejected");
+        assert!(err.to_string().contains("items"), "{err}");
+        let err = Config::parse("[ui.blocks]\nquotes = \"nested\"\n").expect_err("rejected");
+        assert!(err.to_string().contains("nested"), "{err}");
     }
 
     #[test]

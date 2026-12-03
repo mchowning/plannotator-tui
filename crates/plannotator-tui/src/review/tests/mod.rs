@@ -2,6 +2,7 @@
 //! diff viewer, a `TestBackend` frame, and a stand-in for the agent (the one external seam).
 #![allow(clippy::expect_used, clippy::indexing_slicing, clippy::panic, reason = "tests assert by panicking")]
 
+mod approve_flow;
 mod auto_layout;
 #[cfg(unix)]
 mod big;
@@ -18,6 +19,12 @@ mod file_list_mouse;
 mod file_moves;
 #[cfg(unix)]
 mod first_look;
+mod hunk_jump;
+mod inline_engine;
+mod inline_fixes;
+mod inline_flow;
+mod inline_support;
+mod inline_view;
 mod jump_flow;
 mod look;
 mod mouse_flow;
@@ -27,6 +34,8 @@ mod notes_rail;
 mod pi_notes;
 mod place_flow;
 #[cfg(unix)]
+mod post_flow;
+#[cfg(unix)]
 mod pull_flow;
 mod release_view;
 mod rex_picker;
@@ -34,6 +43,7 @@ mod save_keeps_view;
 mod send_flow;
 mod settings_flow;
 mod split_drag;
+mod split_sides;
 mod viewed_flow;
 mod whitespace_flow;
 mod whole_flow;

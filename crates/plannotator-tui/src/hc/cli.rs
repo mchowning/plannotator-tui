@@ -87,9 +87,11 @@ fn target_terminal(terminal: Option<String>) -> Result<String> {
         .context("no hc terminal: pass --terminal or run inside hc (HC_TERMINAL_ID is not set)")
 }
 
-/// `plannotator-tui hc review [--staged | --base REF | --commit SHA | PR]`: a code review of the
-/// terminal's repository. A folder outside a repository, or with nothing to review, fails
-/// before any terminal starts.
+/// `plannotator-tui hc review [--staged | --unstaged | --base REF | --commit SHA | PR |
+/// --pick]`: a code review of the terminal's repository. A folder outside a repository, or a
+/// scope named with nothing to review, fails before any terminal starts; a bare review with
+/// nothing to show, and `--pick`, open the change picker, which captures nothing first.
+/// `--gate` adds Approve.
 fn code_review(args: &[String]) -> Result<()> {
     #[cfg(unix)]
     {
@@ -119,7 +121,7 @@ fn review_terminal(args: &[String]) -> Result<()> {
         }
     }
     let refusal = "hc review takes no folder: it reviews the terminal's repository";
-    let request = crate::review::scope::request(&scope, refusal)?;
+    let (request, gate) = crate::review::scope::request(&scope, refusal)?;
     let target = target_terminal(terminal)?;
     let config = Config::load()?;
     let hc = Hc::from_lookup(|k| std::env::var(k).ok());
@@ -127,7 +129,8 @@ fn review_terminal(args: &[String]) -> Result<()> {
     let folder = fg.cwd.clone().with_context(|| format!("{target} reports no folder"))?;
     let (repo, scope) = crate::review::scope::changes(&folder, &request)?;
     let placement = placement.unwrap_or(config.herdr.placement);
-    launch::start(&hc, &target, &fg, &Review::Code { scope, repo }, placement, config.herdr.split_direction)
+    let review = Review::Code { scope, repo, gate };
+    launch::start(&hc, &target, &fg, &review, placement, config.herdr.split_direction)
 }
 
 /// The review terminal's entry point. hc removes the terminal when this exits, so an error
@@ -155,8 +158,11 @@ fn pane(args: &[String]) -> Result<()> {
             )),
         },
         Some("review") => match args.get(1..).unwrap_or_default() {
-            [scope, repo] => review_pane(scope, Some(std::path::Path::new(repo))),
-            _ => Err(anyhow::anyhow!("hc pane review takes a scope and a repository\n{USAGE}")),
+            [scope, repo] => review_pane(scope, Some(std::path::Path::new(repo)), false),
+            [scope, repo, gate] if gate == "--gate" => {
+                review_pane(scope, Some(std::path::Path::new(repo)), true)
+            }
+            _ => Err(anyhow::anyhow!("hc pane review takes a scope and a repository, then --gate\n{USAGE}")),
         },
         _ => Err(anyhow::anyhow!(USAGE)),
     };
@@ -177,6 +183,15 @@ mod tests {
 
     fn refusal(list: &[&str]) -> String {
         run(&args(list)).map(drop).err().map(|e| e.to_string()).unwrap_or_default()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hc_review_pick_takes_no_other_scope_and_no_folder() {
+        let conflict = refusal(&["review", "--pick", "--staged"]);
+        assert!(conflict.starts_with("--pick chooses what to review in the picker"), "{conflict}");
+        let folder = refusal(&["review", "--pick", "../elsewhere"]);
+        assert_eq!(folder, "hc review takes no folder: it reviews the terminal's repository");
     }
 
     #[test]

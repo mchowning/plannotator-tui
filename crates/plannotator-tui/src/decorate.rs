@@ -39,6 +39,9 @@ pub(crate) struct Decorated {
     pub(crate) text: Text<'static>,
     pub(crate) offsets: Vec<LineOffsets>,
     pub(crate) hangs: Vec<Hang>,
+    /// Per line, the source byte its prefix was built for: its text, a line of syntax alone
+    /// its last mark (an empty item's marker), a line with no source the line before it.
+    pub(crate) placed: Vec<Option<usize>>,
 }
 
 /// Decorate the rendered lines of a block whose source is `source`, at absolute `base`.
@@ -51,8 +54,12 @@ pub(crate) fn decorate(
 ) -> Decorated {
     let mut started = vec![false; syntax.containers.len()];
     let mut context = None;
-    let mut out =
-        Decorated { text: Text::default().style(text.style), offsets: Vec::new(), hangs: Vec::new() };
+    let mut out = Decorated {
+        text: Text::default().style(text.style),
+        offsets: Vec::new(),
+        hangs: Vec::new(),
+        placed: Vec::new(),
+    };
     for (line, offsets) in text.lines.into_iter().zip(offsets) {
         let chars = styled_chars(&line, &offsets);
         let (line, offsets, hang) =
@@ -66,6 +73,7 @@ pub(crate) fn decorate(
         out.text.lines.push(line);
         out.offsets.push(offsets);
         out.hangs.push(hang);
+        out.placed.push(context);
     }
     out
 }
@@ -81,7 +89,11 @@ fn decorate_line(
     context: &mut Option<usize>,
 ) -> Option<(Vec<StyledChar>, Hang)> {
     let offsets = || chars.iter().filter_map(|&(_, _, offset)| offset);
-    let here = offsets().find(|&o| syntax.is_leaf(o)).or_else(|| offsets().next_back());
+    // A line of syntax alone is placed by its last mark: a space after it may be lined up with
+    // the indent of the next item's line.
+    let last_mark =
+        chars.iter().rev().filter(|(ch, ..)| !ch.is_whitespace()).find_map(|&(_, _, offset)| offset);
+    let here = offsets().find(|&o| syntax.is_leaf(o)).or(last_mark).or_else(|| offsets().next_back());
     *context = here.or(*context);
     let chain = syntax.chain((*context)?);
     if chain.is_empty() {
@@ -189,7 +201,7 @@ fn leading_syntax(
 
 /// The text a list item's first line starts with, and its style. `None` for a quote.
 fn mark(container: &Container) -> Option<(String, Style)> {
-    let Kind::Item { number, task, depth, .. } = &container.kind else { return None };
+    let Kind::Item { shown: number, task, depth, .. } = &container.kind else { return None };
     let task = task.as_ref().map(|(_, checked)| if *checked { TASK_DONE } else { TASK_OPEN });
     let text = match (number, task) {
         (Some(n), Some(task)) => format!("{n}. {task}"),

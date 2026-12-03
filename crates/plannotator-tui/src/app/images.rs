@@ -18,16 +18,15 @@ const IMAGE_EXTENSIONS: [&str; 7] = ["png", "jpg", "jpeg", "gif", "webp", "bmp",
 
 impl App {
     /// The note `attach-image` and `remove-image` act on: the rail's selected note, or in
-    /// the document the selected block's note (the rail's selection when it is in the block).
+    /// the document a note on the selected block (the rail's selection when it is on it),
+    /// one that covers it from a block before included.
     pub(super) fn current_note(&self) -> Option<String> {
         let rail = self.rail();
         if self.focus == Focus::Rail {
             return rail.get(self.rail_cursor).map(|e| e.annotation.id.clone());
         }
         let in_block = |index: &usize| {
-            rail.get(*index)
-                .and_then(|e| e.range)
-                .is_some_and(|r| self.open.doc.block_containing(r.start) == Some(self.selected))
+            rail.get(*index).and_then(|e| e.range).is_some_and(|r| self.open.doc.overlaps(self.selected, r))
         };
         let index = Some(self.rail_cursor).filter(in_block).or_else(|| (0..rail.len()).find(in_block))?;
         rail.get(index).map(|e| e.annotation.id.clone())

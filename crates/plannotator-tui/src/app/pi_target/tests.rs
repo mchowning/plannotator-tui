@@ -50,6 +50,27 @@ fn a_line_picks_the_nearest_occurrence_and_alone_picks_its_block() {
     std::fs::remove_dir_all(root).expect("cleanup");
 }
 
+/// A blank line between a loose list's items belongs to no item, but it is in the list.
+#[test]
+fn a_line_between_items_picks_the_first_item_of_its_list() {
+    let (root, mut app, _) = file_app("pi-gap");
+    let path = root.join("docs/a.md");
+    std::fs::write(&path, "Intro\n\n- a\n\n- b\n").expect("rewrite");
+    app.open = super::super::Open::new(
+        super::super::read_file(&path).expect("file"),
+        100,
+        &app.data_dir,
+        &app.project,
+    )
+    .expect("reopen");
+    assert_eq!(note(&mut app, path, None, Some(4)), json!({"ok": true}));
+    let placed = app.open.store.placed();
+    let [one] = placed.as_slice() else { panic!("one note: {placed:?}") };
+    assert_eq!(&app.open.doc.source[one.range.clone()], "- a");
+    drop(placed);
+    std::fs::remove_dir_all(root).expect("cleanup");
+}
+
 #[test]
 fn a_pi_note_says_why_it_did_not_land() {
     let (root, mut app, _) = file_app("pi-refuse");
@@ -88,6 +109,7 @@ fn picking_a_pi_moves_send_and_the_last_row_moves_it_back() {
         ],
         cursor: 0,
         copy_row: false,
+        approving: false,
     };
     app.choose_target(1).expect("choose");
     assert_eq!(app.delivery.describe(), "pi · web");

@@ -27,6 +27,7 @@ use crate::gate::{self, Decision, GateError, ReviewArgs};
 use crate::hc::agent::HcAgent;
 use crate::herdr::context::HerdrEnv;
 use crate::layout::DocLayout;
+use crate::program_status::{Reporter, Status};
 use crate::rex::agent::RexAgent;
 
 pub(crate) const USAGE: &str = "usage:
@@ -37,33 +38,36 @@ pub(crate) const USAGE: &str = "usage:
   plannotator-tui --annotate <file.md> <quote> <text> [comment|looks_good|delete] [--occurrence N]
   plannotator-tui --annotate-block <file.md> <block> <text> [comment|looks_good|delete]
   plannotator-tui --snapshot <file.md> [cols rows scroll] [select-quote] [menu]
-  plannotator-tui review [--staged | --base REF | --commit SHA | PR] [DIR]
+  plannotator-tui review [--staged | --unstaged | --base REF | --commit SHA | PR | --pick] [--gate] [DIR]
   plannotator-tui config [--json]
   plannotator-tui --version
   plannotator-tui herdr open [file.md | folder] [--placement overlay|split|popup] [--deliver-to <pane>]
                              [--gate] [--result-file <path>]
   plannotator-tui herdr last [--placement P] [--deliver-to <pane>] [--newest]
   plannotator-tui herdr terminal [--lines N] [--placement P] [--deliver-to <pane>] [--print]
-  plannotator-tui herdr review [--staged | --base REF | --commit SHA | PR] [--placement P] [--deliver-to <pane>]
+  plannotator-tui herdr review [--staged | --unstaged | --base REF | --commit SHA | PR | --pick] [--placement P]
+                               [--deliver-to <pane>] [--gate]
   plannotator-tui herdr pane
   plannotator-tui rex open [file.md | folder] [--block <id>] [--session <id>] [--paste]
                            [--placement split|popup|tab] [--gate] [--result-file <path>]
   plannotator-tui rex last [--block <id>] [--session <id>] [--newest] [--paste] [--placement P]
   plannotator-tui rex terminal [--block <id>] [--session <id>] [--lines N] [--paste] [--placement P] [--print]
   plannotator-tui rex find [--block <id>] [--session <id>] [--lines N] [--paste] [--placement P]
-  plannotator-tui rex review [--staged | --base REF | --commit SHA | PR] [--block <id>] [--session <id>] [--paste]
-                             [--placement P]
+  plannotator-tui rex review [--staged | --unstaged | --base REF | --commit SHA | PR | --pick] [--block <id>]
+                             [--session <id>] [--paste] [--placement P] [--gate]
   plannotator-tui rex install [--dry-run | --print]
   plannotator-tui rex pane (open <path> [--gate [--result-file <path>]] | last <last args>
-                            | terminal --block <id> [--lines N] | review <scope> <repo>)
+                            | terminal --block <id> [--lines N] | review <scope> <repo> [--gate])
   plannotator-tui pi list [--json]
   plannotator-tui pi send --session <id or name> < feedback.md
   plannotator-tui pi install [--dry-run | --print]
   plannotator-tui hc open [file.md | folder] [--terminal <t>] [--placement overlay|split|popup]
                           [--gate] [--result-file <path>]
   plannotator-tui hc last [--terminal <t>] [--placement P] [--newest] [--session <transcript>]
-  plannotator-tui hc review [--staged | --base REF | --commit SHA | PR] [--terminal <t>] [--placement P]
-  plannotator-tui hc pane (open <path> [--gate [--result-file <path>]] | last <last args> | review <scope> <repo>)
+  plannotator-tui hc review [--staged | --unstaged | --base REF | --commit SHA | PR | --pick] [--terminal <t>]
+                            [--placement P] [--gate]
+  plannotator-tui hc pane (open <path> [--gate [--result-file <path>]] | last <last args>
+                           | review <scope> <repo> [--gate])
   plannotator-tui last [--host claude|codex|pi|omp|copilot|droid|hermes|opencode|cmd|agy] [--pid N] [--session <transcript>]
                        [--session-id <id>] [--stdin] [--print] [--pick N] [--newest]
   plannotator-tui thread list <file.md>
@@ -101,7 +105,7 @@ fn review_delivery(interactive: bool, path: Option<&Path>) -> Box<dyn Delivery> 
     if !interactive {
         return Box::new(Discard);
     }
-    agent_pane().or_else(|| deliver_command(path)).unwrap_or_else(|| Box::new(Clipboard))
+    agent_pane(true).or_else(|| deliver_command(path)).unwrap_or_else(|| Box::new(Clipboard))
 }
 
 /// `PLANNOTATOR_TUI_DELIVER_CMD`, else `[deliver] command`. A config that does not parse
@@ -112,15 +116,28 @@ fn deliver_command(path: Option<&Path>) -> Option<Box<dyn Delivery>> {
     Some(Box::new(command))
 }
 
-/// A gated review sends to the same agent pane; without one its decision goes to the caller.
+/// A gated review sends to the same agent pane; without one, or when the pane cannot reach
+/// it, its decision goes to the caller.
 fn gate_delivery() -> Box<dyn Delivery> {
-    agent_pane().unwrap_or_else(|| Box::new(Caller))
+    agent_pane(false).unwrap_or_else(|| Box::new(Caller))
 }
 
-/// The Rex block, hc terminal or Herdr agent pane the environment names, if any.
-fn agent_pane() -> Option<Box<dyn Delivery>> {
-    if let Some(agent) = RexAgent::from_lookup(|k| std::env::var(k).ok()) {
-        return Some(Box::new(agent));
+/// The Pi that started the review, or the Rex block, hc terminal or Herdr agent pane the
+/// environment names, if any. With `refuse_unreachable`, a Rex launcher's agent that this
+/// pane cannot reach is a target that refuses Send and says why.
+fn agent_pane(refuse_unreachable: bool) -> Option<Box<dyn Delivery>> {
+    // Set only by Pi's `/plannotator-review`, for the review it runs in its own terminal. A
+    // Pi that cannot be found refuses Send: the Rex block, hc terminal or Herdr pane in Pi's
+    // environment is the one the review now runs in.
+    match crate::pi::target::PiSession::from_lookup(|k| std::env::var(k).ok(), &crate::pi::root()) {
+        Some(Ok(pi)) => return Some(Box::new(pi)),
+        Some(Err(gone)) => return Some(Box::new(gone)),
+        None => {}
+    }
+    match RexAgent::from_lookup(|k| std::env::var(k).ok()) {
+        Some(Ok(agent)) => return Some(Box::new(agent)),
+        Some(Err(unreachable)) if refuse_unreachable => return Some(Box::new(unreachable)),
+        _ => {}
     }
     if let Some(agent) = HcAgent::from_lookup(|k| std::env::var(k).ok()) {
         return Some(Box::new(agent));
@@ -486,14 +503,14 @@ fn herdr_review(args: &[String]) -> Result<()> {
 }
 
 /// The pane side of a code-review launcher (`herdr review`, `rex review`, `hc review`).
-pub(crate) fn review_pane(scope: &str, repo: Option<&Path>) -> Result<()> {
+pub(crate) fn review_pane(scope: &str, repo: Option<&Path>, gate: bool) -> Result<()> {
     #[cfg(unix)]
     {
-        crate::review::scope::pane(scope, repo)
+        crate::review::scope::pane(scope, repo, gate)
     }
     #[cfg(not(unix))]
     {
-        let _ = (scope, repo);
+        let _ = (scope, repo, gate);
         anyhow::bail!("code review is not available on Windows yet")
     }
 }
@@ -514,7 +531,7 @@ fn herdr_pane() -> Result<()> {
             ..crate::last::LastOptions::default()
         })
     } else if let Some(scope) = &env.review {
-        review_pane(scope, env.repo.as_deref())
+        review_pane(scope, env.repo.as_deref(), env.gate)
     } else {
         let path = env.file.clone().unwrap_or(std::env::current_dir().context("current directory")?);
         if env.gate { gated_pane(&path, env.result_file.as_deref()) } else { interactive(&path) }
@@ -645,7 +662,10 @@ pub(crate) fn with_terminal<T>(
         crate::theme::resolve(|key| std::env::var(key).ok(), config.ui.theme, crate::theme::detect)?,
         &config.colors,
     );
+    crate::doc::install(config.ui.blocks);
     let mut terminal = ratatui::init();
+    // From here a code review's git runs in the background, off the terminal.
+    plannotator_tui_review::children::screen_taken(true);
     #[cfg(unix)]
     crate::hangup::watch();
     // ratatui's hook leaves the alternate screen and raw mode on a panic. The modes this app
@@ -669,6 +689,7 @@ pub(crate) fn with_terminal<T>(
     let result = run(&mut terminal, Session { config, config_notice, shift_enter });
     release_input(shift_enter);
     ratatui::restore();
+    plannotator_tui_review::children::screen_taken(false);
     result
 }
 
@@ -687,7 +708,7 @@ fn claim_input(shift_enter: bool) {
 }
 
 /// Undo `claim_input` and mouse capture, in reverse order.
-fn release_input(shift_enter: bool) {
+pub(crate) fn release_input(shift_enter: bool) {
     if shift_enter {
         let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
     }
@@ -730,11 +751,28 @@ fn run_editor(
     Ok(outcome)
 }
 
+/// [`run_events`], with the terminal told what the review is doing ([`crate::program_status`]):
+/// waiting on the person while it runs. Its end clears that, as the reporter drops, or
+/// reports the failure.
 fn event_loop(terminal: &mut ratatui::DefaultTerminal, mut app: App) -> Result<Option<Decision>> {
+    let mut status = Reporter::default();
+    let decision = run_events(terminal, &mut app, &mut status);
+    if let Err(err) = &decision {
+        status.report(Status::Error(format!("{err}")));
+    }
+    decision
+}
+
+fn run_events(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    status: &mut Reporter,
+) -> Result<Option<Decision>> {
     app.clipboard = true;
     app.start_pi_link();
     let mut dirty = true;
     while !app.quit {
+        status.report(app.program_status());
         if let Some(request) = app.take_editor_request() {
             let outcome = run_editor(terminal, app.shift_enter, &request)?;
             app.editor_returned(&request, outcome);

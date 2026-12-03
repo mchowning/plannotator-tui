@@ -218,8 +218,9 @@ impl App {
             let kind = entry.annotation.anchor.kind();
             let highlighted = match (&part, entry.range) {
                 _ if rail_focused => index == self.rail_cursor,
-                (Some(part), Some(range)) => part.contains(&range.start),
-                _ => block == Some(self.selected),
+                (Some(part), Some(range)) => crate::doc::covers(range, part),
+                (_, Some(range)) => self.open.doc.overlaps(self.selected, range),
+                _ => false,
             };
             let lines = Self::bubble_lines(entry, usize::from(rail.width.saturating_sub(4)), highlighted);
             let height = (lines.len() as u16 + 2).min(rail.bottom().saturating_sub(y));
