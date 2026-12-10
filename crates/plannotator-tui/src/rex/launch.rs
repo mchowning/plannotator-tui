@@ -158,14 +158,15 @@ pub(crate) fn agent(rex: &Rex, block: &str) -> Result<Foreground> {
     Ok(fg)
 }
 
-/// Open the review beside or over `block`.
+/// Open the review beside or over `block`, or in a tab; a popup's floating layer or the tab's
+/// window comes back.
 pub(crate) fn run(
     rex: &Rex,
     block: &str,
     review: &Review,
     handoff: Handoff,
     placement: RexPlacement,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let fg = agent(rex, block)?;
     let review = match review {
         Review::Find { lines } => Review::Open(Some(newest_markdown(rex, block, &fg, *lines)?), None),
@@ -175,7 +176,8 @@ pub(crate) fn run(
 }
 
 /// Open `review`, resolved, beside or over `block`, where `fg` runs. A code review starts in the
-/// repository's root; anything else in the block's folder.
+/// repository's root; anything else in the block's folder. A popup's floating layer or a tab's
+/// window comes back.
 pub(crate) fn open(
     rex: &Rex,
     block: &str,
@@ -183,7 +185,7 @@ pub(crate) fn open(
     review: &Review,
     handoff: Handoff,
     placement: RexPlacement,
-) -> Result<()> {
+) -> Result<Option<String>> {
     let exe = std::env::current_exe().context("finding the plannotator-tui binary")?;
     let mut args = argv(&exe, block, fg, review, handoff)?;
     if placement == RexPlacement::Tab {
@@ -304,6 +306,18 @@ mod tests {
     fn a_script_names_the_agent_when_its_file_is_called_after_it() {
         let script = r#"{"foreground":{"pid":9,"name":"node","argv0":"node","script":"/opt/bin/pi"}}"#;
         assert_eq!(parse(script).host, Some("pi"));
+    }
+
+    #[test]
+    fn omp_is_recognised_by_process_name_and_status_report() {
+        let omp_proc = r#"{"foreground":{"pid":42,"name":"omp","argv0":"omp","cwd":"/Users/me/project"}}"#;
+        let fg = parse(omp_proc);
+        assert_eq!(fg.host, Some("omp"));
+        let omp_status = r#"{"records":[{"state":"idle","app":"omp","owner":{"pid":42}}]}"#;
+        assert_eq!(reported_host(&status(omp_status), 42), Some("omp"));
+        let args = argv(Path::new("/bin/pt"), "block:b", &fg, &Review::Last { newest: false }, Handoff::Send)
+            .expect("argv");
+        assert!(args.ends_with(&["last", "--pid", "42", "--host", "omp"].map(str::to_owned)), "{args:?}");
     }
 
     #[test]

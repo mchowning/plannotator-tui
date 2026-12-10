@@ -329,6 +329,9 @@ pub(crate) struct App {
     keys_filter: keys::KeyFilter,
     /// Copy selections to the terminal clipboard (off for headless runs).
     pub(crate) clipboard: bool,
+    /// The command that brings this review back after the terminal restarts; `None` for a
+    /// run that should not come back (`program_resume`).
+    pub(crate) resume: Option<crate::program_resume::Command>,
     pub(crate) quit: bool,
 }
 
@@ -417,6 +420,7 @@ impl App {
             keys_scroll: 0,
             keys_filter: keys::KeyFilter::default(),
             clipboard: false,
+            resume: None,
             quit: false,
         })
     }

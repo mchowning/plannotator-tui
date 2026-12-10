@@ -931,16 +931,44 @@ Rex for Mac binds none of these keys by default. Change or add keys, or bind non
 
 ```lua
 require("plannotator.annotate").setup{
-  placement = "split",                       -- tab | split | popup; default: [rex] placement, else tab
+  placement = "popup",                       -- tab | split | popup; default: [rex] placement, else tab
+  toggle = true,                             -- with popups: a key also minimizes and restores one
   keys = { annotate_gate = "ctrl+cmd+a", annotate_last = false },
   -- annotate_review_pick = false leaves Ctrl+Cmd+P alone;
   -- keys = false binds none; the actions stay in the palette
+  resume = false,                            -- Rex does not reopen reviews after a restart
 }
 ```
 
 A key you give any action in `keys` takes it from the default that had it: with
 `annotate_gate = "ctrl+cmd+p"`, Ctrl+Cmd+P opens the gate and the picker gets no key. A key
 you bind yourself with `rex.bind` wins when that line comes after `setup{}`.
+
+A key can have its own placement, which wins over the one from `setup{}` or the config file.
+Bind the key yourself, or give the action a table in `keys`:
+
+```lua
+rex.bind("shift+cmd+o", "annotate_last", { placement = "popup" })
+rex.bind("ctrl+cmd+o", "annotate_open", { placement = "split" })
+-- or: setup{ keys = { annotate_last = { key = "shift+cmd+o", placement = "popup" } } }
+-- (a table without `key` keeps the action's default key; for an action with no default key,
+-- setup{} stops with an error)
+```
+
+`toggle = true`, in `setup{}` or for one key, makes a popup's key also hide and show it:
+
+- The first press opens the review in a popup.
+- A press while the popup has focus minimizes it. The review keeps running, with its notes.
+  Any Annotate key with toggle does this when pressed in a popup the module opened.
+- A press in the pane it reviews brings the popup back, with focus. A key of the same action
+  whose placement is a tab or a split opens one instead.
+
+Each pane keeps one popup per action. In a pane with a minimized review, another action's key
+opens a second popup, and the minimized review comes back only with its own key. The module
+forgets its popups when Rex reloads its config. After a reload, a key opens a new review, and
+the old one stays minimized in Rex. Toggle needs `session.set_layer_state`. Preview.23 and
+preview.26 have it. A Rex without it opens a new review on every press in the pane, as without
+toggle. When Rex refuses to minimize a popup, the key shows Rex's error and opens nothing.
 
 A review opens full size in a tab of its own, as Herdr's overlay does. It can open instead in
 a split to the right of the pane, so the agent stays in view, or in a floating popup over the
@@ -953,10 +981,14 @@ placement = "tab"   # tab (full size, default) | split | popup
 ```
 
 The tab is a new tab (a Rex window) in the agent's session, named `Annotate · ` and the file,
-agent or folder it reviews. Send and `P` work as in a split. When the review ends, Rex closes
-its tab and plannotator-tui shows the pane it was opened from again, unless you have moved to
-another tab by then. Earlier releases opened a split by default; set `placement = "split"` to
-keep that.
+agent or folder it reviews. Opened from a key or the palette, Rex switches to the tab: the
+server makes it the session's active tab, and Rex Annotate asks the app that ran the action to
+show it, since Rex for Mac keeps its own selected tab. Opened from a shell or by an agent, the
+tab opens and becomes the server's active tab, but Rex may stay on the tab you are on. Send and
+`P` work as in a split. When the review ends, Rex closes its tab and plannotator-tui focuses
+the pane it was opened from again, unless you have moved to another tab by then; Rex for Mac
+1.0 may show a different neighbouring tab. Earlier releases opened a split by default; set
+`placement = "split"` to keep that.
 
 While a review is open it reports itself waiting on you with Rex's [Program Status
 Protocol](https://www.superlogical.com/rex/docs/build/program-status) (OSC 7501), so Rex marks
@@ -965,7 +997,29 @@ change picker on its own reports nothing. Only a terminal that the review draws 
 gets the report: tmux and Herdr do not pass it on. Terminals that do not know OSC 7501 ignore
 it.
 
-Everything goes through the Rex server, so the app's Remote Control setting can stay off.
+It also tells the terminal how to reopen itself with Rex's [Program Resume
+Protocol](https://www.superlogical.com/rex/docs/build/program-resume) (OSC 7577), so a Rex that
+restarts brings the review back in the same pane. A file or folder review reopens on its path, and
+a code review as it was launched, as `review <folder> <scope flags>`. Reviews run with `--gate`, `--json` or `--result-file`, and
+reviews Pi drives, don't report: their caller is gone after a restart, and Pi resumes itself. Quitting clears the
+record, and a hang-up or crash keeps it. No program the review starts, such as the editor or
+the deliver command, inherits the terminal's token.
+
+Rex reruns only commands its trust rules allow. Rex Annotate's `setup{}` adds the rules for a
+document review and a code review, under your home folder, so loading the module is the only setup.
+`setup{ resume = false }` leaves them out. To turn off one rule, set it to `false` after `setup{}`,
+for example `rex.set("resume.trust.plannotator-annotate-review", false)` for code reviews. The rules
+need a Rex with `rex.set` and `rex.match`, checked on preview.26. Preview.23 has neither, and the
+module still loads there without the rules. A pull request comes back only when you gave it with
+`--pr`; `review 12`, `review #12` and a link don't report. If you pasted the
+`resume.trust.plannotator-tui*` rules from an earlier version of this README, delete them: a code
+review now reports `review <folder> <scope flags>`, and most of them no longer match it.
+
+To see what Rex would rerun in a pane, and why it would not, run
+`rex block call -b "$REX_BLOCK" program_resume_records` there.
+
+Everything works with the app's Remote Control setting off: the app runs Rex Annotate's
+actions itself, and the rest goes through the Rex server.
 
 ### Launchers
 
@@ -981,8 +1035,9 @@ plannotator-tui rex review [--staged | --unstaged | --base REF | --commit SHA | 
 
 The pane is `--block <id>`, else `REX_BLOCK`, so an agent that runs a launcher in its own
 shell reviews itself; that is how it hands you a plan. `--placement split|popup|tab` overrides the
-config. `--paste` puts the feedback in the agent's prompt without pressing Enter and focuses the
-agent's pane, so you can edit it first; the header says `claude prompt in a1d6db`.
+config. A popup launch prints the popup's Rex layer ID, alone on stdout, for Rex Annotate's
+toggle, and a tab launch prints the tab's Rex window ID. `--paste` puts the feedback in the
+agent's prompt without pressing Enter and focuses the agent's pane, so you can edit it first; the header says `claude prompt in a1d6db`.
 `rex open --gate [--result-file <path>]` adds Approve for a sign-off, as `herdr open --gate` does.
 `rex review` reviews the git repository of the pane's folder, as `herdr review` does: a folder
 that is not in a repository, or a scope you named with no changes to review, fails before any

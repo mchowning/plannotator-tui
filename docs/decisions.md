@@ -635,3 +635,70 @@ Unchanged: every other failure shows the screen with the reason, as before; outs
 both cases are errors; `--print` prints nothing and exits 0. Hermes and OpenCode name a shared
 database, so a missing one stays an error. The page is an ordinary transient document: notes
 on it are possible and Send would send them, as on a folder's placeholder page.
+
+## 21. A review tells the terminal how to bring it back (2026-12-04)
+
+A terminal that restarts loses the review in its panes. Rex's Program Resume Protocol (OSC 7577,
+<https://www.superlogical.com/rex/docs/build/program-resume>) lets a program tell its terminal
+the command that reopens the screen, and Rex reruns it in the same pane
+(`crates/plannotator-tui/src/program_resume.rs`). The terminal turns reporting on by putting
+`OSC7577_TOKEN` in the program's environment. Each report is signed with it. Without it no
+command is built and nothing is sent. A terminal that does not know the sequence ignores it.
+
+What resumes:
+
+- `plannotator-tui <file|folder>`, and the Rex, Herdr and hc pane launchers, resume as
+  `[exe, <absolute path>]`. Notes persist in the data folder. The path alone restores the work.
+- A code review that is not gated, run as `plannotator-tui review`, resumes as it was launched,
+  rebuilt from its parsed arguments as `[exe, review, <absolute folder>, <scope flags>]`
+  (`review/resume.rs`). Seen on Rex preview.26: a report with a flag before the folder matched
+  no rule (`no_rule`), and the same report with the flag after it was trusted, so the flags go
+  last. For a rule with `flags`, the record takes its flags from the command line the process
+  started with, not from the report: a review started with `--staged` that reported no flag
+  came back with `--staged`, and a reported `--pr 12` the process was not started with was
+  dropped. A scope picked after launch is never reported. A pull request given without `--pr`
+  (`12`, `#12`, a link) doesn't report: Rex would drop the `--pr` and bring back
+  `review <folder>`, a review of the uncommitted changes. The pane launchers' code review
+  (`pane review`) doesn't report, since its argv names pre-restart panes.
+
+`exe` is the bare `plannotator-tui` when `PATH` finds this same binary by that name, and the full
+path otherwise. A Rex trust rule names a program, and a path would tie the rule to one install.
+
+Rex Annotate's `setup{}` (`src/rex/annotate.lua`) adds the trust rules, by the bare name and by
+the path `rex install` wrote, after the actions and inside `pcall`, so a Rex that rejects a rule
+still loads the actions and keys. `setup{ resume = false }` leaves them out. A test fails when
+the rule's flag list and `scope_flags` in `review/resume.rs` disagree.
+
+The rules are on unless turned off. They only rerun a review of a path under the home folder
+(the home folder itself does not match), which the person had open in that pane, so they are
+narrow, and Rex's built-in `claude` rule trusts more. The six rules the README asked people to
+paste by hand meant nobody got the feature.
+
+What does not, and why:
+
+- `--gate`, `--json` and `--result-file` runs. The caller reading stdout or the result file is
+  gone after a restart, so a reopened review would have nobody to answer.
+- A review Pi drives. It only means something inside Pi, and Pi resumes itself.
+- `last` and `terminal` show a snapshot of another pane or a transcript. `find` and the headless
+  tools don't draw a screen.
+
+When it clears: only when the person quits, which is the event loop returning `Ok`. A hang-up,
+SIGHUP or SIGTERM, a panic and a loop error all exit without a clear, since those are the
+restarts resume exists for. The terminal drops a record itself when its owner exits outside a
+terminal shutdown. For that reason the reporter has no `Drop`, unlike decision 19's, which
+clears on drop.
+
+A report goes out when the command changes, and again after the editor gives the terminal back,
+since the editor may have reported over it.
+
+No child inherits `OSC7577_TOKEN`, as the spec asks of a program that reports. A program the
+person runs in the foreground, such as `nvim`, reports resume itself, and it must not do that as
+this review. Every program the app starts, the editor and the deliver command as well as `git`,
+`gh`, `rex` and `herdr`, is made by one function that removes the variable
+(`plannotator_tui_review::children::command`). Removing it from the process environment at
+startup would cover every child at once, but `std::env::remove_var` is `unsafe` in Rust 2024,
+and the workspace forbids `unsafe`.
+
+Out of scope: scroll and cursor position, resuming `last`, and carrying the delivery target
+across a restart. After a restart Send falls back to the deliver command, then the clipboard,
+and the agent picker can aim it again.
