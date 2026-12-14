@@ -41,6 +41,8 @@ mod selection;
 mod send;
 mod status;
 #[cfg(test)]
+mod step_tests;
+#[cfg(test)]
 mod tests;
 mod thread_view;
 mod threads;
